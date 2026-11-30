@@ -1,0 +1,35 @@
+#!/bin/sh
+# KubeOS: no "remove the live medium ... press ENTER" prompt when the live system shuts down.
+#
+# WHEN   chroot stage, after the kernel is installed (the initramfs exists) and before
+#        the binary stage.
+# WHY    /usr/bin/live-medium-eject defaults LIVE_MEDIUM_EJECT_VERBOSE to true, so every
+#        shutdown of the live system stops and waits for a keypress - including the
+#        reboot the installer triggers when the install has finished. The user pressed
+#        Enter once, the machine started shutting down, and then stopped at
+#        "Please remove the live-medium, close the tray (if any) and press ENTER to
+#        continue:" (screenshot 2026-11-29). The medium is a USB stick or an ISO; there
+#        is nothing to remove by hand, and the installer's own "press Enter to reboot"
+#        must be the only keypress.
+# SAFE   Re-runnable; only the DEFAULT changes, so an explicit
+#        LIVE_MEDIUM_EJECT_VERBOSE in the environment still wins. The initramfs is
+#        rebuilt because the shutdown hook that calls this script lives in the initrd.
+set -eu
+
+log() { echo "kubeos 8500: $*"; }
+
+for f in /usr/bin/live-medium-eject /bin/live-medium-eject; do
+    [ -f "$f" ] || continue
+    sed -i 's|LIVE_MEDIUM_EJECT_VERBOSE="${LIVE_MEDIUM_EJECT_VERBOSE:-true}"|LIVE_MEDIUM_EJECT_VERBOSE="${LIVE_MEDIUM_EJECT_VERBOSE:-false}"|' "$f"
+    if grep -q 'LIVE_MEDIUM_EJECT_VERBOSE:-false' "$f"; then
+        log "patched $f (no shutdown keypress)"
+    else
+        log "WARNING: could not patch $f"
+    fi
+done
+
+if command -v update-initramfs >/dev/null 2>&1; then
+    log "rebuilding the initramfs so the shutdown hook carries the patched script"
+    update-initramfs -u -k all >/dev/null 2>&1 \
+        || log "WARNING: update-initramfs failed; the prompt may still appear"
+fi

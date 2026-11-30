@@ -59,6 +59,10 @@ lvm2
 # named here on purpose; it is already present on the nodes tested so far, which is exactly
 # why the ISO must not rely on that.
 python3
+# python3-pil: the installer (kubeos-installer) draws its UI on the framebuffer with
+# Pillow - text, boxes and the KUBEOS wordmark - because Debian's installer cannot
+# show a form. Without it the installer cannot start at all.
+python3-pil
 # xfsprogs: /usr/bin/kubeos-storage-init formats the pod-data thin volume with
 # XFS on first boot. Without this package mkfs.xfs does not exist and first boot
 # would leave pod data on the root filesystem (warn-only, so the node would still
@@ -81,7 +85,20 @@ util-linux-extra
 fdisk
 gdisk
 parted
+# The installer formats and copies the target disk itself, so the live system needs
+# every tool the engine calls: mkfs.vfat (dosfstools), unsquashfs (squashfs-tools)
+# and mkfs.ext4 (e2fsprogs). The first test run failed at "missing tool: mkfs.vfat".
+dosfstools
+squashfs-tools
+e2fsprogs
 memtest86+
+# The installer writes the bootloader itself (kubeos-installer), so the live
+# system needs grub-install and the platform modules. grub-common alone only
+# carries grub-mkconfig/update-grub, which is why the first engine test copied
+# the rootfs correctly and then failed at "chroot: grub-install: not found".
+grub2-common
+grub-pc-bin
+grub-efi-amd64-bin
 
 #Section: KubeOS
 # KubeOS's own content arrives as packages from https://repo.kubeos.in (see
@@ -166,6 +183,10 @@ syslinux-utils
 
 #Section: Boot splash
 plymouth
+# msmtp: the SMTP client the dashboard's Notifications page and kubeos-alerts use to
+# deliver the administrator's mail. An address alone cannot send anything, and a full
+# MTA (postfix/exim) is a daemon this appliance does not need.
+msmtp
 # The kubeos theme draws its messages with Image.Text(), which the script plugin can
 # only render through label-pango.so -- that plugin lives in plymouth-label, NOT in
 # plymouth. Without it every update-initramfs warns
@@ -215,9 +236,11 @@ openssh-client
 openssh-server
 
 #Section: Live system components
-# Needed by the Live entry. They also land on the installed disk, which is
-# unavoidable with `--debian-installer live`: the installed system is a copy of the
-# live root filesystem.
+# Needed by the Live entry. They also land on the installed disk, because the
+# installed system is a copy of the live root filesystem (the engine strips them
+# with strip_live() after the copy).
+# No debootstrap: the debootstrap install plan was deleted on 2026-11-30 (user: it wasted
+# their time). The engine copies the live root and strips the live layer; nothing uses it.
 live-boot
 live-config
 live-config-systemd

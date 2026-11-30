@@ -8,13 +8,14 @@
 #        runs on first boot anyway. Enabling is all this hook does.
 # SAFE   Re-runnable: `systemctl enable` on an enabled unit is a no-op.
 #
-# node-setup.service is enabled by the relative symlink that ships in
-# config/includes.chroot/etc/systemd/system/multi-user.target.wants/, so
-# `systemctl enable` must NOT be called for it: the path already exists, systemd
-# refuses to replace it ("Failed to enable unit: File ... already exists") and
-# with `set -e` that aborts the whole build. A copy that dereferences symlinks
-# can also leave a plain text file containing "../node-setup.service", so
-# the link is repaired here and then verified the way systemd would see it.
+# node-setup.service is part of multi-user.target ON PURPOSE: the login prompt waits
+# for the cluster, so when the prompt appears the node is already Ready - the d-i
+# behaviour the user asked for (2026-11-29: "yeah this is what i want.. on that time i
+# only said to do like that for reducing as much user wait time"). The setup's own
+# messages are on the console while it runs, so the wait is visible, not a silent
+# screen. `systemctl enable` must NOT be called for it: the path already exists and
+# systemd refuses to replace it ("Failed to enable unit: File ... already exists"),
+# which with `set -e` aborts the build.
 set -eu
 
 WANT=/etc/systemd/system/multi-user.target.wants/node-setup.service
@@ -22,7 +23,7 @@ WANT=/etc/systemd/system/multi-user.target.wants/node-setup.service
 log() { echo "kubeos 9050: $*"; }
 
 if [ ! -L "$WANT" ]; then
-    log "the node-setup wants entry is missing or not a symlink, recreating it"
+    log "creating the node-setup wants entry (the prompt waits for the cluster)"
     rm -f "$WANT"
     ln -s ../node-setup.service "$WANT"
 fi

@@ -29,9 +29,8 @@
 #                      archive-areas include non-free and non-free-firmware for
 #                      the NIC/GPU firmware a node may need.
 #   release            trixie = Debian 13.
-#   installer          "live" installs the live root filesystem, and the GTK
-#                      frontend is what the KubeOS theme in
-#                      config/includes.installer/ dresses.
+#   installer          none: Debian's installer is not built at all (see the
+#                      "installer" group below).
 #   firmware           --firmware-chroot false: live-build has a chroot_firmware
 #                      stage that installs EVERY firmware package in the archive
 #                      (measured: 832 MiB in 39 packages) no matter what
@@ -56,6 +55,12 @@
 #                      ISO9660 label show (that is a separate field: the volume
 #                      label keeps the capitalised product name).
 #   output             --source false: no extra source ISO is produced.
+#   installer          --debian-installer none: KubeOS has its OWN installer (the
+#                      "KubeOS Install" entry boots the live system with
+#                      kubeos.install=1), so Debian's is not built. This drops
+#                      binary/install/ (~220 MB), config/includes.installer/ and
+#                      installer.list.binary (user, 2026-11-30: "remove debian
+#                      installer related things").
 #   kernel             KubeOS ships its OWN kernel (user decision 2026-11-22), so the
 #                      ISO must not install Debian's. live-build decides this with two
 #                      options, and the installed package name is their concatenation -
@@ -103,9 +108,8 @@ lb config noauto \
 --distribution trixie \
 --linux-packages "linux-image" \
 --linux-flavours "kubeos" \
---debian-installer "live" \
---debian-installer-gui "true" \
---debian-installer-distribution "trixie" \
+--debian-installer none \
+--memtest "memtest86+" \
 --cache-packages false \
 --archive-areas "main contrib non-free non-free-firmware" \
 --parent-archive-areas "main contrib non-free non-free-firmware" \
@@ -114,7 +118,7 @@ lb config noauto \
 --iso-publisher "KubeOS" \
 --iso-volume "KubeOS 0.1.0 alpha Live" \
 --source false \
---bootappend-live "boot=live components quiet splash loglevel=3" \
+--bootappend-live "boot=live components systemd.ssh_auto=no quiet splash loglevel=3 console=ttyS0,115200n8 console=tty0" \
 --debootstrap-options "--include=apt-transport-https,ca-certificates,openssl" \
 --firmware-chroot false \
 --debconf-frontend noninteractive

@@ -1,0 +1,619 @@
+#!/usr/bin/env python3
+# KubeOS install engine - writes the answers from the installer UI onto a disk.
+#
+# WHEN   Called by kubeos-installer after the review page, or by hand for testing:
+#            kubeos-install-engine --answers answers.json --target /dev/vdb
+# WHY    The installer UI collects answers; this is the part that touches the
+#        disk. It reproduces exactly the layout the old Debian-installer recipe
+#        produced (its partman hook, removed with the d-i on 2026-11-30):
+#        GPT with a bios_grub area, an EFI partition and one LVM PV; VG kubeos-vg
+#        with lv-swap and lv-root; the rest of the VG left FREE on purpose, because
+#        kubeos-storage-init turns it into the kubeos-data thin pool at first boot.
+# SAFE   Refuses to run on the disk that carries / . Every command is logged to
+#        stdout and to /run/kubeos-installer/install.log. --dry-run prints the
+#        plan and changes nothing.
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+VG = "kubeos-vg"
+BOOT_MB = 1          # bios_grub area for GRUB's core image
+EFI_MB = 538         # same size Debian's own efi-boot-lvm-root recipe uses
+SQUASH_CANDIDATES = (
+    "/run/live/medium/live/filesystem.squashfs",
+    "/lib/live/mount/medium/live/filesystem.squashfs",
+    "/run/live/rootfs/filesystem.squashfs",
+)
+
+LOG_PATH = "/run/kubeos-installer/install.log"
+
+
+class Engine:
+    def __init__(self, answers, target, dry_run=False, squashfs=""):
+        self.a = answers
+        self.target = target
+        self.dry = dry_run
+        self.squash_override = squashfs
+        self.log_lines = []
+        self.step_no = 0
+        # The number of progress() calls install() makes, in order: partition, lvm,
+        # filesystems, mount_target, copy_root, configure, prepare, storage_pool,
+        # strip_live, bootloader, verify, Finishing. It used to be 8, so the bar hit
+        # 100% at storage_pool and the last four steps (strip_live, grub, verify,
+        # Finishing) ran with a full bar - the user's complaint, 2026-11-30: "at 100%
+        # completion effect the background process goin on from creaeing the data pool
+        # to grub etc". Keep this equal to the number of progress() calls.
+        self.step_total = 12
+
+    # -- plumbing --------------------------------------------------------------
+    def log(self, msg):
+        line = "kubeos-install: %s" % msg
+        print(line, flush=True)
+        self.log_lines.append(line)
+        try:
+            os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+            with open(LOG_PATH, "a") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+
+    def progress(self, label):
+        """One line the UI turns into a progress bar; not part of the log."""
+        self.step_no += 1
+        print("##PROGRESS %d %d %s" % (self.step_no, self.step_total, label),
+              flush=True)
+
+    @staticmethod
+    def clean(text):
+        """Drop the progress bars tools like unsquashfs draw with carriage returns."""
+        out = []
+        for line in text.replace("\r", "\n").split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            if re.fullmatch(r"[\[\]=<>\-\\|/ .0-9%]+", line):
+                continue
+            out.append(line)
+        return out
+
+    def run(self, cmd, check=True):
+        self.log("$ " + " ".join(cmd))
+        if self.dry:
+            return 0
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True)
+        for line in self.clean(proc.stdout):
+            self.log("  " + line)
+        if check and proc.returncode != 0:
+            raise RuntimeError("%s failed (exit %d)" % (cmd[0], proc.returncode))
+        return proc.returncode
+
+    def write_file(self, path, content, mode=None):
+        self.log("write %s" % path)
+        if self.dry:
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(content)
+        if mode is not None:
+            os.chmod(path, mode)
+
+    # -- checks ----------------------------------------------------------------
+    def check(self):
+        if not os.path.exists(self.target):
+            raise RuntimeError("target %s does not exist" % self.target)
+        root_src = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "/"],
+                                  capture_output=True, text=True).stdout.strip()
+        parent = subprocess.run(["lsblk", "-no", "PKNAME", root_src],
+                                capture_output=True, text=True).stdout.strip()
+        if parent and os.path.join("/dev", parent) == self.target:
+            raise RuntimeError("refusing to install onto %s: it carries the running "
+                               "system" % self.target)
+        # On a live-boot system / is an overlay, so the check above cannot see the
+        # medium. Installing onto the USB stick the machine booted from destroys
+        # the running system halfway through the copy.
+        for path in ("/run/live/medium", "/lib/live/mount/medium", "/run/live/rootfs"):
+            if not os.path.exists(path):
+                continue
+            src = subprocess.run(["findmnt", "-n", "-o", "SOURCE", path],
+                                 capture_output=True, text=True).stdout.strip()
+            if not src:
+                continue
+            live_parent = subprocess.run(["lsblk", "-no", "PKNAME", src],
+                                         capture_output=True, text=True).stdout.strip()
+            if live_parent and os.path.join("/dev", live_parent) == self.target:
+                raise RuntimeError("refusing to install onto %s: it is the live "
+                                   "medium this machine booted from" % self.target)
+        for tool in ("sgdisk", "pvcreate", "vgcreate", "lvcreate", "mkfs.ext4",
+                     "mkfs.vfat", "mkswap", "unsquashfs", "grub-install"):
+            if not shutil.which(tool):
+                raise RuntimeError("missing tool: %s" % tool)
+        squash = self.squashfs()
+        if not squash:
+            raise RuntimeError("no filesystem.squashfs found (is this the live system?)")
+        self.log("target %s, live root %s" % (self.target, squash))
+
+    def squashfs(self):
+        if self.squash_override:
+            return self.squash_override
+        for path in SQUASH_CANDIDATES:
+            if os.path.exists(path):
+                return path
+        return ""
+
+    # -- steps -----------------------------------------------------------------
+    def partition(self):
+        self.progress("Partitioning %s..." % self.target)
+        self.log("partitioning %s (GPT: bios_grub, EFI, LVM)" % self.target)
+        self.run(["sgdisk", "--zap-all", self.target])
+        self.run(["sgdisk", "-n", "1:0:+%dM" % BOOT_MB, "-t", "1:ef02",
+                  "-c", "1:KubeOS bios boot", self.target])
+        self.run(["sgdisk", "-n", "2:0:+%dM" % EFI_MB, "-t", "2:ef00",
+                  "-c", "2:KubeOS EFI", self.target])
+        self.run(["sgdisk", "-n", "3:0:0", "-t", "3:8e00",
+                  "-c", "3:KubeOS LVM", self.target])
+        self.run(["partprobe", self.target], check=False)
+        time.sleep(1)
+
+    def lvm(self):
+        self.progress("Creating the volume group...")
+        swap_gib = int(self.a.get("Swap", "4") or 4)
+        root_gib = int(self.a.get("Root", "32") or 32)
+        pv = self.target + "3"
+        self.log("LVM: %s -> %s, lv-swap %dG, lv-root %dG" % (pv, VG, swap_gib, root_gib))
+        self.run(["pvcreate", "-y", "-ff", pv])
+        self.run(["vgcreate", VG, pv])
+        if swap_gib > 0:
+            self.run(["lvcreate", "-y", "-L", "%dG" % swap_gib, "-n", "lv-swap", VG])
+        self.run(["lvcreate", "-y", "-L", "%dG" % root_gib, "-n", "lv-root", VG])
+
+    def filesystems(self):
+        self.progress("Formatting the filesystems...")
+        self.log("filesystems: ext4 on lv-root, swap on lv-swap, vfat on the EFI partition")
+        self.run(["mkfs.ext4", "-q", "-F", "-L", "kubeos-root",
+                  "/dev/%s/lv-root" % VG])
+        if int(self.a.get("Swap", "4") or 0) > 0:
+            self.run(["mkswap", "-L", "kubeos-swap", "/dev/%s/lv-swap" % VG])
+        self.run(["mkfs.vfat", "-F", "32", "-n", "KUBEOS-EFI", self.target + "2"])
+
+    def mount_target(self):
+        self.progress("Mounting the target...")
+        self.log("mounting the new system under /target")
+        os.makedirs("/target", exist_ok=True)
+        self.run(["mount", "/dev/%s/lv-root" % VG, "/target"])
+        os.makedirs("/target/boot/efi", exist_ok=True)
+        self.run(["mount", self.target + "2", "/target/boot/efi"])
+
+    def copy_root(self):
+        self.progress("Copying data to disk...")
+        squash = self.squashfs()
+        self.log("copying the live root onto the disk (this is the long step)")
+        self.run(["unsquashfs", "-f", "-d", "/target", squash])
+
+    def bind_mounts(self):
+        for path in ("dev", "proc", "sys", "run"):
+            os.makedirs("/target/" + path, exist_ok=True)
+            self.run(["mount", "--bind", "/" + path, "/target/" + path], check=False)
+
+    def configure(self):
+        self.progress("Configuring the system...")
+        self.log("writing hostname, hosts, fstab, network and account")
+        hostname = self.a.get("Hostname", "kubeos") or "kubeos"
+        self.write_file("/target/etc/hostname", hostname + "\n")
+        self.write_file("/target/etc/hosts",
+                        "127.0.0.1\tlocalhost\n"
+                        "127.0.1.1\t%s\n"
+                        "::1\t\tlocalhost ip6-localhost ip6-loopback\n" % hostname)
+
+        # fstab: root, EFI, swap (the data pool is created at first boot)
+        root_uuid = self.uuid("/dev/%s/lv-root" % VG)
+        efi_uuid = self.uuid(self.target + "2")
+        lines = ["# /etc/fstab - written by the KubeOS installer",
+                 "UUID=%s\t/\text4\terrors=remount-ro\t0\t1" % root_uuid,
+                 "UUID=%s\t/boot/efi\tvfat\tumask=0077\t0\t1" % efi_uuid]
+        if int(self.a.get("Swap", "4") or 0) > 0:
+            lines.append("UUID=%s\tnone\tswap\tsw\t0\t0"
+                         % self.uuid("/dev/%s/lv-swap" % VG))
+        self.write_file("/target/etc/fstab", "\n".join(lines) + "\n")
+
+        self.write_locale()
+        self.write_timezone()
+        self.write_network(hostname)
+        self.write_account()
+        self.write_email()
+
+        # The old d-i recipe wrote this from its partman hook and the first boot
+        # read it to size the pod-data thin pool; without it kubeos-storage-init
+        # falls back to a fixed reserve (user, 2026-11-29: "in past debian installer
+        # there are some preseed commands and first boot service.. is it the same
+        # way like it?").
+        self.write_file("/target/etc/kubeos/storage.conf",
+                        "# KubeOS installer: disk-layout answers for THIS machine.\n"
+                        "# Read by /usr/bin/kubeos-storage-init on first boot. Do not edit.\n"
+                        "VG=%s\n"
+                        "DATA_POOL=kubeos-data\n"
+                        "DATA_LV=pod-data\n"
+                        "DATA_MOUNT=/opt/local-path-provisioner\n"
+                        "MAXDATA_GIB=%s\n"
+                        "MINFREE_GIB=%s\n"
+                        % (VG, self.a.get("Data", "0") or "0",
+                           self.a.get("Minfree", "8") or "8"))
+
+        # A fresh machine identity, so every install is not the same host. An EMPTY
+        # /etc/machine-id is systemd's documented "generate a new one on first boot"
+        # trigger; DELETING the file instead makes systemd demand a writable /etc
+        # before the root has been remounted read-write, which it is not at that
+        # point - the first boot then logs "System cannot boot: Missing
+        # /etc/machine-id and /etc is mounted read-only" (measured 2026-11-29).
+        if not self.dry:
+            self.write_file("/target/etc/machine-id", "")
+            for path in ("/target/var/lib/kubeos/initialized",):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    def write_locale(self):
+        """Apply the language and keyboard the installer asked for. The engine used
+        to collect both and write neither, so every install came out with the live
+        session's C locale and us keyboard - the installed system is only "the same
+        as a Debian-installer install" if the installer writes the same things."""
+        locale = (self.a.get("Language") or "").strip()
+        layout = (self.a.get("Keyboard layout") or "").strip()
+        if locale:
+            self.write_file("/target/etc/default/locale", 'LANG="%s"\n' % locale)
+            self.write_file("/target/etc/locale.gen", "%s UTF-8\n" % locale)
+            if self.run(["chroot", "/target", "locale-gen"], check=False) != 0:
+                self.log("  note: locale-gen failed; the system keeps the C locale")
+        if layout:
+            self.write_file("/target/etc/default/keyboard",
+                            'XKBMODEL="pc105"\n'
+                            'XKBLAYOUT="%s"\n'
+                            'XKBVARIANT=""\n'
+                            'XKBOPTIONS=""\n' % layout)
+
+    @staticmethod
+    def _norm_country(name):
+        """iso3166.tab and the installer's country list spell the same country
+        differently ("Antigua & Barbuda" vs "Antigua and Barbuda", "Central African
+        Rep." vs "Central African Republic"), so both sides are normalised."""
+        name = name.lower().split(",")[0]
+        name = name.replace("&", " and ")
+        name = re.sub(r"\b(republic|rep\.?|the|of|and)\b", " ", name)
+        name = re.sub(r"[^a-z ]", " ", name)
+        return " ".join(name.split())
+
+    def write_timezone(self):
+        """The country the user picked decides the timezone, the way d-i's
+        localechooser did: country name -> ISO code (iso3166.tab) -> the first zone
+        for that code (zone.tab). Falls back to UTC, which is what the live session
+        runs in."""
+        country = (self.a.get("Country") or "").strip()
+        zone = ""
+        if country:
+            code = ""
+            try:
+                with open("/usr/share/zoneinfo/iso3166.tab") as fh:
+                    for line in fh:
+                        if line.startswith("#") or "\t" not in line:
+                            continue
+                        c, name = line.rstrip("\n").split("\t", 1)
+                        if self._norm_country(name) == self._norm_country(country):
+                            code = c
+                            break
+            except OSError:
+                pass
+            if code:
+                try:
+                    with open("/usr/share/zoneinfo/zone.tab") as fh:
+                        for line in fh:
+                            if line.startswith("#") or "\t" not in line:
+                                continue
+                            parts = line.rstrip("\n").split("\t")
+                            if len(parts) >= 3 and parts[0] == code:
+                                zone = parts[2]
+                                break
+                except OSError:
+                    pass
+        if not zone:
+            zone = "UTC"
+        self.write_file("/target/etc/timezone", zone + "\n")
+        link = "/target/etc/localtime"
+        try:
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.symlink("/usr/share/zoneinfo/" + zone, link)
+            self.log("timezone: %s (country %s)" % (zone, country or "not given"))
+        except OSError as exc:
+            self.log("  note: could not set /etc/localtime: %s" % exc)
+
+    def write_network(self, hostname):
+        adapter = self.a.get("Network adapter", "")
+        name = adapter.split()[0] if adapter else "enp1s0"
+        cidr = self.a.get("Address / CIDR", "")
+        gateway = self.a.get("Gateway", "")
+        dns = self.a.get("DNS server", "")
+        if not cidr:
+            return
+        conf = ("[connection]\n"
+                "id=kubeos\n"
+                "type=ethernet\n"
+                "interface-name=%s\n"
+                "autoconnect=true\n"
+                "\n[ipv4]\n"
+                "method=manual\n"
+                "address1=%s,%s\n"
+                "dns=%s;\n"
+                "may-fail=false\n"
+                "\n[ipv6]\n"
+                "method=ignore\n" % (name, cidr, gateway, dns))
+        self.write_file("/target/etc/NetworkManager/system-connections/kubeos.nmconnection",
+                        conf, mode=0o600)
+        # node-setup reads this: inside the chroot the kernel reports the LIVE address,
+        # so the prepare would otherwise build the PKI and the kubelet for the live IP
+        # and the installed node would never register (measured 2026-11-29).
+        address = cidr.split("/")[0].strip()
+        if address:
+            self.write_file("/target/etc/kubeos/node-ip", address + "\n")
+        self.log("network: %s static %s via %s" % (name, cidr, gateway))
+
+    def write_account(self):
+        password = self.a.get("Root password", "")
+        if not password:
+            self.log("WARNING: no root password given; the installed system keeps a "
+                     "locked root account and no console login will work")
+            return
+        if self.dry:
+            self.log("set the root password")
+            return
+        proc = subprocess.run(["chroot", "/target", "chpasswd"], input="root:%s\n" % password,
+                              text=True, capture_output=True)
+        if proc.returncode != 0:
+            self.log("  chpasswd failed (%s), writing the hash directly"
+                     % proc.stderr.strip())
+        if not self.password_is_set():
+            self.set_password_direct(password)
+        if self.password_is_set():
+            self.log("root password set")
+        else:
+            self.log("WARNING: could not set the root password; the installed system "
+                     "will not accept a console login")
+
+    @staticmethod
+    def shadow_root_hash():
+        try:
+            with open("/target/etc/shadow") as fh:
+                for line in fh:
+                    if line.startswith("root:"):
+                        return line.split(":")[1]
+        except OSError:
+            pass
+        return ""
+
+    def password_is_set(self):
+        """A locked account has "*", "!" or "!!" in the hash field; anything else is
+        a real hash. chpasswd through PAM can fail inside a chroot, so the result is
+        checked instead of trusted."""
+        return self.shadow_root_hash() not in ("", "*", "!", "!!")
+
+    def set_password_direct(self, password):
+        """Write the SHA-512 hash straight into /etc/shadow, the way `chpasswd -e`
+        would. Used when chpasswd itself fails."""
+        out = subprocess.run(["openssl", "passwd", "-6", password],
+                             capture_output=True, text=True).stdout.strip()
+        if not out:
+            self.log("  openssl passwd produced nothing")
+            return
+        path = "/target/etc/shadow"
+        try:
+            with open(path) as fh:
+                lines = fh.read().splitlines()
+        except OSError as exc:
+            self.log("  could not read %s: %s" % (path, exc))
+            return
+        for i, line in enumerate(lines):
+            if line.startswith("root:"):
+                parts = line.split(":")
+                parts[1] = out
+                lines[i] = ":".join(parts)
+        try:
+            with open(path, "w") as fh:
+                fh.write("\n".join(lines) + "\n")
+        except OSError as exc:
+            self.log("  could not write %s: %s" % (path, exc))
+
+    def write_email(self):
+        """The administrator's address, if one was given. It is OPTIONAL and it is not
+        an account: it is where this node sends its own alerts (node NotReady, disk
+        nearly full, certificate expiring), and the dashboard's Notifications page
+        edits it afterwards. Stored as one line in /etc/kubeos/admin-email."""
+        email = (self.a.get("Email address") or "").strip()
+        if not email:
+            self.log("no administrator address given; alerts stay on this node")
+            return
+        self.write_file("/target/etc/kubeos/admin-email", email + "\n")
+
+    @staticmethod
+    def uuid(device):
+        out = subprocess.run(["blkid", "-s", "UUID", "-o", "value", device],
+                             capture_output=True, text=True).stdout.strip()
+        return out or "unknown"
+
+    def storage_pool(self):
+        """Create the pod-data thin pool now, not at the first boot.
+
+        The pool is pure disk work - lvcreate, mkfs.xfs, an fstab entry, a mount -
+        and none of it needs the installed system to be running, so doing it here
+        takes ~10 s off the first boot (user, 2026-11-29: "put whatever config
+        possible without even reboot at installer and put only that config part
+        after first reboot which is not possible without reboot"). The script is
+        the same one the first boot runs, and it is idempotent: if it fails here,
+        the first boot simply does it again.
+        """
+        self.progress("Creating the pod data pool...")
+        self.log("running kubeos-storage-init in the new system")
+        rc = self.run(["chroot", "/target", "/usr/bin/kubeos-storage-init"],
+                      check=False)
+        if rc != 0:
+            self.log("WARNING: kubeos-storage-init failed (rc=%s); the first boot "
+                     "will create the pool instead" % rc)
+
+    def prepare(self):
+        """Write the per-machine PKI, the kubeconfigs and the kubelet/kube-proxy
+        configuration into the new system, exactly as d-i's late_command used to run
+        `node-setup --prepare-only` in the target. First boot then only has to start
+        services instead of doing all of it in front of a silent console. Warn-only:
+        node-setup is idempotent and the first boot repeats anything missing."""
+        self.progress("Preparing the node configuration...")
+        # kubeadm derives every certificate SAN from the hostname, and inside the
+        # chroot the kernel still reports the LIVE session's name - so the prepare
+        # produced a PKI for the wrong machine and node-setup had to regenerate it on
+        # first boot ("WARNING: the existing certificates do not belong to this
+        # machine", measured 2026-11-29). d-i's late_command set the hostname before
+        # running the prepare for exactly this reason.
+        hostname = (self.a.get("Hostname") or "kubeos").strip() or "kubeos"
+        subprocess.run(["hostname", hostname], check=False)
+        self.log("running node-setup --prepare-only in the new system (hostname %s)"
+                 % hostname)
+        if self.run(["chroot", "/target", "/usr/bin/node-setup", "--prepare-only"],
+                    check=False) != 0:
+            self.log("  WARNING: the prepare step failed; first boot will do it again "
+                     "from scratch (slower, same result)")
+
+    def strip_live(self):
+        """Make the installed system a normal Debian system, not a live one.
+
+        The installed root is the LIVE root, so it carries live-boot/live-config and
+        an initramfs built with the live-boot hook. That initramfs mounts its own /dev
+        and switches root, and it is what made getty@tty1's
+        `ConditionPathExists=/dev/tty0` fail on the installed system (measured
+        2026-11-29: the local console had no login prompt while the serial one did).
+        A Debian-installer install has none of this. Removing the live packages and
+        rebuilding the initramfs is what makes the installed system boot exactly like
+        a d-i install - the user's question, 2026-11-29: "cann't it possible kubeos
+        installer work like debian installer..??"
+        """
+        self.progress("Cleaning up the live system...")
+        self.log("removing the live-boot packages from the new system")
+        rc = self.run(["chroot", "/target", "dpkg", "-r", "live-boot", "live-config",
+                       "live-config-systemd", "live-tools"], check=False)
+        if rc != 0:
+            self.log("WARNING: could not remove the live packages (rc=%s); the "
+                     "installed system keeps the live initramfs" % rc)
+        self.log("rebuilding the initramfs without the live-boot hook")
+        rc = self.run(["chroot", "/target", "update-initramfs", "-u", "-k", "all"],
+                      check=False)
+        if rc != 0:
+            self.log("WARNING: update-initramfs failed (rc=%s)" % rc)
+
+    def bootloader(self):
+        self.progress("Installing the boot loader on %s..." % self.target)
+        self.log("installing GRUB for BIOS and UEFI")
+        bios = self.run(["chroot", "/target", "grub-install", "--target=i386-pc",
+                         "--boot-directory=/boot", self.target], check=False)
+        efi = self.run(["chroot", "/target", "grub-install", "--target=x86_64-efi",
+                        "--efi-directory=/boot/efi", "--boot-directory=/boot",
+                        "--removable"], check=False)
+        if bios != 0 and efi != 0:
+            raise RuntimeError("GRUB could not be installed for BIOS or UEFI")
+        if bios != 0:
+            self.log("  note: BIOS install failed, this disk boots UEFI only")
+        if efi != 0:
+            self.log("  note: UEFI install failed, this disk boots BIOS only")
+        # update-grub is a wrapper around grub-mkconfig; use whichever exists, and
+        # fail loudly if neither does - a system without grub.cfg does not boot.
+        # (It used to ignore the fallback's exit code, so a half-installed system
+        # could still report success - user, 2026-11-28: "installation also not
+        # succesfull at backend only frontend it showcases completed".)
+        if self.run(["chroot", "/target", "update-grub"], check=False) != 0:
+            if self.run(["chroot", "/target", "grub-mkconfig", "-o",
+                         "/boot/grub/grub.cfg"], check=False) != 0:
+                raise RuntimeError("no grub.cfg could be generated for the new system")
+
+    def verify(self):
+        """Look at what was actually written before the UI says "complete". A
+        system without a kernel, an initramfs or a grub.cfg does not boot, and the
+        user should be told here rather than after a reboot."""
+        self.progress("Checking the installed system...")
+        self.log("verifying the installed system")
+        problems = []
+        for path in ("/target/boot/grub/grub.cfg", "/target/etc/fstab",
+                     "/target/etc/hostname"):
+            if not os.path.exists(path):
+                problems.append("missing " + path)
+        if not glob.glob("/target/boot/vmlinuz-*"):
+            problems.append("no kernel in /target/boot")
+        if not glob.glob("/target/boot/initrd.img-*"):
+            problems.append("no initramfs in /target/boot")
+        if problems:
+            raise RuntimeError("; ".join(problems))
+        self.log("verified: grub.cfg, fstab, hostname, kernel and initramfs are in place")
+
+    def save_log(self):
+        """Keep the install log on the new system: /run dies with the live session,
+        so after a reboot there was no evidence of what the engine did."""
+        try:
+            os.makedirs("/target/var/log", exist_ok=True)
+            with open("/target/var/log/kubeos-install.log", "w") as fh:
+                fh.write("\n".join(self.log_lines) + "\n")
+            self.log("install log copied to /var/log/kubeos-install.log")
+        except OSError as exc:
+            self.log("  note: could not save the log on the target: %s" % exc)
+
+    def unmount(self):
+        for path in ("opt/local-path-provisioner", "run", "sys", "proc", "dev",
+                     "boot/efi", ""):
+            self.run(["umount", "-R", "/target/" + path] if path else ["umount", "/target"],
+                     check=False)
+
+    # -- the whole thing -------------------------------------------------------
+    def install(self):
+        self.check()
+        self.partition()
+        self.lvm()
+        self.filesystems()
+        self.mount_target()
+        self.copy_root()
+        self.bind_mounts()
+        self.configure()
+        self.prepare()
+        self.storage_pool()
+        self.strip_live()
+        self.bootloader()
+        self.verify()
+        self.save_log()
+        self.unmount()
+        self.progress("Finishing...")
+        self.log("install finished")
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description="KubeOS install engine")
+    ap.add_argument("--answers", required=True, help="answers.json from the installer UI")
+    ap.add_argument("--target", required=True, help="disk to install onto, e.g. /dev/vdb")
+    ap.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
+    ap.add_argument("--squashfs", default="", help="override the live squashfs (testing)")
+    args = ap.parse_args(argv)
+
+    with open(args.answers) as fh:
+        answers = json.load(fh)
+
+    engine = Engine(answers, args.target, dry_run=args.dry_run,
+                    squashfs=args.squashfs)
+    try:
+        engine.install()
+    except Exception as exc:                      # noqa: BLE001 - report, never traceback
+        engine.log("FAILED: %s" % exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

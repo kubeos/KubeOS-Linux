@@ -1,0 +1,1010 @@
+{
+ "countries": [
+  "Afghanistan",
+  "Albania",
+  "Algeria",
+  "American Samoa",
+  "Andorra",
+  "Angola",
+  "Anguilla",
+  "Antarctica",
+  "Antigua and Barbuda",
+  "Argentina",
+  "Armenia",
+  "Aruba",
+  "Australia",
+  "Austria",
+  "Azerbaijan",
+  "Bahamas",
+  "Bahrain",
+  "Bangladesh",
+  "Barbados",
+  "Belarus",
+  "Belgium",
+  "Belize",
+  "Benin",
+  "Bermuda",
+  "Bhutan",
+  "Bolivia, Plurinational State of",
+  "Bonaire, Sint Eustatius and Saba",
+  "Bosnia and Herzegovina",
+  "Botswana",
+  "Bouvet Island",
+  "Brazil",
+  "British Indian Ocean Territory",
+  "Brunei Darussalam",
+  "Bulgaria",
+  "Burkina Faso",
+  "Burundi",
+  "Cabo Verde",
+  "Cambodia",
+  "Cameroon",
+  "Canada",
+  "Cayman Islands",
+  "Central African Republic",
+  "Chad",
+  "Chile",
+  "China",
+  "Christmas Island",
+  "Cocos (Keeling) Islands",
+  "Colombia",
+  "Comoros",
+  "Congo",
+  "Congo, The Democratic Republic of the",
+  "Cook Islands",
+  "Costa Rica",
+  "Croatia",
+  "Cuba",
+  "Curaçao",
+  "Cyprus",
+  "Czechia",
+  "Côte d'Ivoire",
+  "Denmark",
+  "Djibouti",
+  "Dominica",
+  "Dominican Republic",
+  "Ecuador",
+  "Egypt",
+  "El Salvador",
+  "Equatorial Guinea",
+  "Eritrea",
+  "Estonia",
+  "Eswatini",
+  "Ethiopia",
+  "Falkland Islands (Malvinas)",
+  "Faroe Islands",
+  "Fiji",
+  "Finland",
+  "France",
+  "French Guiana",
+  "French Polynesia",
+  "French Southern Territories",
+  "Gabon",
+  "Gambia",
+  "Georgia",
+  "Germany",
+  "Ghana",
+  "Gibraltar",
+  "Greece",
+  "Greenland",
+  "Grenada",
+  "Guadeloupe",
+  "Guam",
+  "Guatemala",
+  "Guernsey",
+  "Guinea",
+  "Guinea-Bissau",
+  "Guyana",
+  "Haiti",
+  "Heard Island and McDonald Islands",
+  "Holy See (Vatican City State)",
+  "Honduras",
+  "Hong Kong",
+  "Hungary",
+  "Iceland",
+  "India",
+  "Indonesia",
+  "Iran, Islamic Republic of",
+  "Iraq",
+  "Ireland",
+  "Isle of Man",
+  "Italy",
+  "Jamaica",
+  "Japan",
+  "Jersey",
+  "Jordan",
+  "Kazakhstan",
+  "Kenya",
+  "Kiribati",
+  "Korea, Democratic People's Republic of",
+  "Korea, Republic of",
+  "Kuwait",
+  "Kyrgyzstan",
+  "Lao People's Democratic Republic",
+  "Latvia",
+  "Lebanon",
+  "Lesotho",
+  "Liberia",
+  "Libya",
+  "Liechtenstein",
+  "Lithuania",
+  "Luxembourg",
+  "Macao",
+  "Madagascar",
+  "Malawi",
+  "Malaysia",
+  "Maldives",
+  "Mali",
+  "Malta",
+  "Marshall Islands",
+  "Martinique",
+  "Mauritania",
+  "Mauritius",
+  "Mayotte",
+  "Mexico",
+  "Micronesia, Federated States of",
+  "Moldova, Republic of",
+  "Monaco",
+  "Mongolia",
+  "Montenegro",
+  "Montserrat",
+  "Morocco",
+  "Mozambique",
+  "Myanmar",
+  "Namibia",
+  "Nauru",
+  "Nepal",
+  "Netherlands",
+  "New Caledonia",
+  "New Zealand",
+  "Nicaragua",
+  "Niger",
+  "Nigeria",
+  "Niue",
+  "Norfolk Island",
+  "North Macedonia",
+  "Northern Mariana Islands",
+  "Norway",
+  "Oman",
+  "Pakistan",
+  "Palau",
+  "Palestine",
+  "Panama",
+  "Papua New Guinea",
+  "Paraguay",
+  "Peru",
+  "Philippines",
+  "Pitcairn",
+  "Poland",
+  "Portugal",
+  "Puerto Rico",
+  "Qatar",
+  "Romania",
+  "Russian Federation",
+  "Rwanda",
+  "Réunion",
+  "Saint Barthélemy",
+  "Saint Helena, Ascension and Tristan da Cunha",
+  "Saint Kitts and Nevis",
+  "Saint Lucia",
+  "Saint Martin (French part)",
+  "Saint Pierre and Miquelon",
+  "Saint Vincent and the Grenadines",
+  "Samoa",
+  "San Marino",
+  "Sao Tome and Principe",
+  "Saudi Arabia",
+  "Senegal",
+  "Serbia",
+  "Seychelles",
+  "Sierra Leone",
+  "Singapore",
+  "Sint Maarten (Dutch part)",
+  "Slovakia",
+  "Slovenia",
+  "Solomon Islands",
+  "Somalia",
+  "South Africa",
+  "South Georgia and the South Sandwich Islands",
+  "South Sudan",
+  "Spain",
+  "Sri Lanka",
+  "Sudan",
+  "Suriname",
+  "Svalbard and Jan Mayen",
+  "Sweden",
+  "Switzerland",
+  "Syrian Arab Republic",
+  "Taiwan, Province of China",
+  "Tajikistan",
+  "Tanzania, United Republic of",
+  "Thailand",
+  "Timor-Leste",
+  "Togo",
+  "Tokelau",
+  "Tonga",
+  "Trinidad and Tobago",
+  "Tunisia",
+  "Turkmenistan",
+  "Turks and Caicos Islands",
+  "Tuvalu",
+  "Türkiye",
+  "Uganda",
+  "Ukraine",
+  "United Arab Emirates",
+  "United Kingdom",
+  "United States",
+  "United States Minor Outlying Islands",
+  "Uruguay",
+  "Uzbekistan",
+  "Vanuatu",
+  "Venezuela, Bolivarian Republic of",
+  "Viet Nam",
+  "Virgin Islands, British",
+  "Virgin Islands, U.S.",
+  "Wallis and Futuna",
+  "Western Sahara",
+  "Yemen",
+  "Zambia",
+  "Zimbabwe",
+  "Åland Islands"
+ ],
+ "layouts": [
+  "af",
+  "al",
+  "am",
+  "apl",
+  "ara",
+  "at",
+  "au",
+  "az",
+  "ba",
+  "bd",
+  "be",
+  "bg",
+  "bqn",
+  "br",
+  "bt",
+  "bw",
+  "by",
+  "ca",
+  "cd",
+  "ch",
+  "cm",
+  "cn",
+  "cz",
+  "de",
+  "dk",
+  "dz",
+  "ee",
+  "eg",
+  "epo",
+  "es",
+  "et",
+  "eu",
+  "fi",
+  "fo",
+  "fr",
+  "gb",
+  "ge",
+  "gh",
+  "gn",
+  "gr",
+  "hr",
+  "hu",
+  "id",
+  "ie",
+  "il",
+  "in",
+  "iq",
+  "ir",
+  "is",
+  "it",
+  "jp",
+  "ke",
+  "kg",
+  "kh",
+  "kr",
+  "kz",
+  "la",
+  "lk",
+  "lt",
+  "lv",
+  "ma",
+  "md",
+  "me",
+  "mk",
+  "ml",
+  "mm",
+  "mn",
+  "mt",
+  "mv",
+  "my",
+  "ng",
+  "nl",
+  "no",
+  "np",
+  "nz",
+  "pc",
+  "ph",
+  "pk",
+  "pl",
+  "pt",
+  "ro",
+  "rs",
+  "ru",
+  "se",
+  "si",
+  "sk",
+  "sn",
+  "sy",
+  "tg",
+  "th",
+  "tj",
+  "tm",
+  "tr",
+  "tw",
+  "tz",
+  "ua",
+  "us",
+  "uz",
+  "vn",
+  "za"
+ ],
+ "languages": [
+  {
+   "locale": "aa_DJ",
+   "name": "Afar"
+  },
+  {
+   "locale": "af_ZA",
+   "name": "Afrikaans"
+  },
+  {
+   "locale": "ak_GH",
+   "name": "Akan"
+  },
+  {
+   "locale": "sq_AL",
+   "name": "Albanian"
+  },
+  {
+   "locale": "am_ET",
+   "name": "Amharic"
+  },
+  {
+   "locale": "ar_AE",
+   "name": "Arabic"
+  },
+  {
+   "locale": "an_ES",
+   "name": "Aragonese"
+  },
+  {
+   "locale": "hy_AM",
+   "name": "Armenian"
+  },
+  {
+   "locale": "as_IN",
+   "name": "Assamese"
+  },
+  {
+   "locale": "az_AZ",
+   "name": "Azerbaijani"
+  },
+  {
+   "locale": "eu_ES",
+   "name": "Basque"
+  },
+  {
+   "locale": "be_BY",
+   "name": "Belarusian"
+  },
+  {
+   "locale": "bn_BD",
+   "name": "Bengali"
+  },
+  {
+   "locale": "bi_VU",
+   "name": "Bislama"
+  },
+  {
+   "locale": "nb_NO",
+   "name": "Bokmål, Norwegian; Norwegian Bokmål"
+  },
+  {
+   "locale": "bs_BA",
+   "name": "Bosnian"
+  },
+  {
+   "locale": "br_FR",
+   "name": "Breton"
+  },
+  {
+   "locale": "bg_BG",
+   "name": "Bulgarian"
+  },
+  {
+   "locale": "my_MM",
+   "name": "Burmese"
+  },
+  {
+   "locale": "ca_AD",
+   "name": "Catalan; Valencian"
+  },
+  {
+   "locale": "km_KH",
+   "name": "Central Khmer"
+  },
+  {
+   "locale": "ce_RU",
+   "name": "Chechen"
+  },
+  {
+   "locale": "zh_CN",
+   "name": "Chinese"
+  },
+  {
+   "locale": "cv_RU",
+   "name": "Chuvash"
+  },
+  {
+   "locale": "kw_GB",
+   "name": "Cornish"
+  },
+  {
+   "locale": "hr_HR",
+   "name": "Croatian"
+  },
+  {
+   "locale": "cs_CZ",
+   "name": "Czech"
+  },
+  {
+   "locale": "da_DK",
+   "name": "Danish"
+  },
+  {
+   "locale": "dv_MV",
+   "name": "Divehi; Dhivehi; Maldivian"
+  },
+  {
+   "locale": "nl_AW",
+   "name": "Dutch; Flemish"
+  },
+  {
+   "locale": "dz_BT",
+   "name": "Dzongkha"
+  },
+  {
+   "locale": "en_AG",
+   "name": "English"
+  },
+  {
+   "locale": "eo",
+   "name": "Esperanto"
+  },
+  {
+   "locale": "et_EE",
+   "name": "Estonian"
+  },
+  {
+   "locale": "fo_FO",
+   "name": "Faroese"
+  },
+  {
+   "locale": "fi_FI",
+   "name": "Finnish"
+  },
+  {
+   "locale": "fr_BE",
+   "name": "French"
+  },
+  {
+   "locale": "ff_SN",
+   "name": "Fulah"
+  },
+  {
+   "locale": "gd_GB",
+   "name": "Gaelic; Scottish Gaelic"
+  },
+  {
+   "locale": "gl_ES",
+   "name": "Galician"
+  },
+  {
+   "locale": "lg_UG",
+   "name": "Ganda"
+  },
+  {
+   "locale": "ka_GE",
+   "name": "Georgian"
+  },
+  {
+   "locale": "de_AT",
+   "name": "German"
+  },
+  {
+   "locale": "el_GR",
+   "name": "Greek, Modern (1453-)"
+  },
+  {
+   "locale": "gu_IN",
+   "name": "Gujarati"
+  },
+  {
+   "locale": "ht_HT",
+   "name": "Haitian; Haitian Creole"
+  },
+  {
+   "locale": "ha_NG",
+   "name": "Hausa"
+  },
+  {
+   "locale": "he_IL",
+   "name": "Hebrew"
+  },
+  {
+   "locale": "hi_IN",
+   "name": "Hindi"
+  },
+  {
+   "locale": "hu_HU",
+   "name": "Hungarian"
+  },
+  {
+   "locale": "is_IS",
+   "name": "Icelandic"
+  },
+  {
+   "locale": "ig_NG",
+   "name": "Igbo"
+  },
+  {
+   "locale": "id_ID",
+   "name": "Indonesian"
+  },
+  {
+   "locale": "ia_FR",
+   "name": "Interlingua (International Auxiliary Language Association)"
+  },
+  {
+   "locale": "iu_CA",
+   "name": "Inuktitut"
+  },
+  {
+   "locale": "ik_CA",
+   "name": "Inupiaq"
+  },
+  {
+   "locale": "ga_IE",
+   "name": "Irish"
+  },
+  {
+   "locale": "it_CH",
+   "name": "Italian"
+  },
+  {
+   "locale": "kl_GL",
+   "name": "Kalaallisut; Greenlandic"
+  },
+  {
+   "locale": "kn_IN",
+   "name": "Kannada"
+  },
+  {
+   "locale": "ks_IN",
+   "name": "Kashmiri"
+  },
+  {
+   "locale": "kk_KZ",
+   "name": "Kazakh"
+  },
+  {
+   "locale": "rw_RW",
+   "name": "Kinyarwanda"
+  },
+  {
+   "locale": "ky_KG",
+   "name": "Kirghiz; Kyrgyz"
+  },
+  {
+   "locale": "kv_RU",
+   "name": "Komi"
+  },
+  {
+   "locale": "ku_TR",
+   "name": "Kurdish"
+  },
+  {
+   "locale": "lo_LA",
+   "name": "Lao"
+  },
+  {
+   "locale": "lv_LV",
+   "name": "Latvian"
+  },
+  {
+   "locale": "li_BE",
+   "name": "Limburgan; Limburger; Limburgish"
+  },
+  {
+   "locale": "ln_CD",
+   "name": "Lingala"
+  },
+  {
+   "locale": "lt_LT",
+   "name": "Lithuanian"
+  },
+  {
+   "locale": "lb_LU",
+   "name": "Luxembourgish; Letzeburgesch"
+  },
+  {
+   "locale": "mk_MK",
+   "name": "Macedonian"
+  },
+  {
+   "locale": "mg_MG",
+   "name": "Malagasy"
+  },
+  {
+   "locale": "ms_MY",
+   "name": "Malay"
+  },
+  {
+   "locale": "ml_IN",
+   "name": "Malayalam"
+  },
+  {
+   "locale": "mt_MT",
+   "name": "Maltese"
+  },
+  {
+   "locale": "gv_GB",
+   "name": "Manx"
+  },
+  {
+   "locale": "mi_NZ",
+   "name": "Maori"
+  },
+  {
+   "locale": "mr_IN",
+   "name": "Marathi"
+  },
+  {
+   "locale": "mn_MN",
+   "name": "Mongolian"
+  },
+  {
+   "locale": "nr_ZA",
+   "name": "Ndebele, South; South Ndebele"
+  },
+  {
+   "locale": "ne_NP",
+   "name": "Nepali"
+  },
+  {
+   "locale": "se_NO",
+   "name": "Northern Sami"
+  },
+  {
+   "locale": "nn_NO",
+   "name": "Norwegian Nynorsk; Nynorsk, Norwegian"
+  },
+  {
+   "locale": "oc_FR",
+   "name": "Occitan (post 1500); Provençal"
+  },
+  {
+   "locale": "or_IN",
+   "name": "Oriya"
+  },
+  {
+   "locale": "om_ET",
+   "name": "Oromo"
+  },
+  {
+   "locale": "os_RU",
+   "name": "Ossetian; Ossetic"
+  },
+  {
+   "locale": "pa_IN",
+   "name": "Panjabi; Punjabi"
+  },
+  {
+   "locale": "fa_IR",
+   "name": "Persian"
+  },
+  {
+   "locale": "pl_PL",
+   "name": "Polish"
+  },
+  {
+   "locale": "pt_BR",
+   "name": "Portuguese"
+  },
+  {
+   "locale": "ps_AF",
+   "name": "Pushto; Pashto"
+  },
+  {
+   "locale": "ro_RO",
+   "name": "Romanian; Moldavian; Moldovan"
+  },
+  {
+   "locale": "ru_RU",
+   "name": "Russian"
+  },
+  {
+   "locale": "sm_WS",
+   "name": "Samoan"
+  },
+  {
+   "locale": "sa_IN",
+   "name": "Sanskrit"
+  },
+  {
+   "locale": "sc_IT",
+   "name": "Sardinian"
+  },
+  {
+   "locale": "sr_ME",
+   "name": "Serbian"
+  },
+  {
+   "locale": "sd_IN",
+   "name": "Sindhi"
+  },
+  {
+   "locale": "si_LK",
+   "name": "Sinhala; Sinhalese"
+  },
+  {
+   "locale": "sk_SK",
+   "name": "Slovak"
+  },
+  {
+   "locale": "sl_SI",
+   "name": "Slovenian"
+  },
+  {
+   "locale": "so_DJ",
+   "name": "Somali"
+  },
+  {
+   "locale": "st_ZA",
+   "name": "Sotho, Southern"
+  },
+  {
+   "locale": "es_AR",
+   "name": "Spanish; Castilian"
+  },
+  {
+   "locale": "su_ID",
+   "name": "Sundanese"
+  },
+  {
+   "locale": "sw_KE",
+   "name": "Swahili"
+  },
+  {
+   "locale": "ss_ZA",
+   "name": "Swati"
+  },
+  {
+   "locale": "sv_FI",
+   "name": "Swedish"
+  },
+  {
+   "locale": "tl_PH",
+   "name": "Tagalog"
+  },
+  {
+   "locale": "tg_TJ",
+   "name": "Tajik"
+  },
+  {
+   "locale": "ta_IN",
+   "name": "Tamil"
+  },
+  {
+   "locale": "tt_RU",
+   "name": "Tatar"
+  },
+  {
+   "locale": "te_IN",
+   "name": "Telugu"
+  },
+  {
+   "locale": "th_TH",
+   "name": "Thai"
+  },
+  {
+   "locale": "bo_CN",
+   "name": "Tibetan"
+  },
+  {
+   "locale": "ti_ER",
+   "name": "Tigrinya"
+  },
+  {
+   "locale": "to_TO",
+   "name": "Tonga (Tonga Islands)"
+  },
+  {
+   "locale": "ts_ZA",
+   "name": "Tsonga"
+  },
+  {
+   "locale": "tn_ZA",
+   "name": "Tswana"
+  },
+  {
+   "locale": "tr_CY",
+   "name": "Turkish"
+  },
+  {
+   "locale": "tk_TM",
+   "name": "Turkmen"
+  },
+  {
+   "locale": "ug_CN",
+   "name": "Uighur; Uyghur"
+  },
+  {
+   "locale": "uk_UA",
+   "name": "Ukrainian"
+  },
+  {
+   "locale": "ur_IN",
+   "name": "Urdu"
+  },
+  {
+   "locale": "uz_UZ",
+   "name": "Uzbek"
+  },
+  {
+   "locale": "ve_ZA",
+   "name": "Venda"
+  },
+  {
+   "locale": "vi_VN",
+   "name": "Vietnamese"
+  },
+  {
+   "locale": "wa_BE",
+   "name": "Walloon"
+  },
+  {
+   "locale": "cy_GB",
+   "name": "Welsh"
+  },
+  {
+   "locale": "fy_NL",
+   "name": "Western Frisian"
+  },
+  {
+   "locale": "wo_SN",
+   "name": "Wolof"
+  },
+  {
+   "locale": "xh_ZA",
+   "name": "Xhosa"
+  },
+  {
+   "locale": "yi_US",
+   "name": "Yiddish"
+  },
+  {
+   "locale": "yo_NG",
+   "name": "Yoruba"
+  },
+  {
+   "locale": "zu_ZA",
+   "name": "Zulu"
+  }
+ ],
+ "layout_names": [
+  "Dari",
+  "Albanian",
+  "Armenian",
+  "APL",
+  "Arabic",
+  "German (Austria)",
+  "English (Australia)",
+  "Azerbaijani",
+  "Bosnian",
+  "Bangla",
+  "Belgian",
+  "Bulgarian",
+  "BQN",
+  "Portuguese (Brazil)",
+  "Dzongkha",
+  "Tswana",
+  "Belarusian",
+  "French (Canada)",
+  "French (Democratic Republic of the Congo)",
+  "German (Switzerland)",
+  "English (Cameroon)",
+  "Chinese",
+  "Czech",
+  "German",
+  "Danish",
+  "Berber (Algeria, Latin)",
+  "Estonian",
+  "Arabic (Egypt)",
+  "Esperanto",
+  "Spanish",
+  "Amharic",
+  "EurKEY (Western Europe)",
+  "Finnish",
+  "Faroese",
+  "French",
+  "English (UK)",
+  "Georgian",
+  "English (Ghana)",
+  "N'Ko (AZERTY)",
+  "Greek",
+  "Croatian",
+  "Hungarian",
+  "Indonesian (Latin)",
+  "Irish",
+  "Hebrew",
+  "Indian",
+  "Arabic (Iraq)",
+  "Persian",
+  "Icelandic",
+  "Italian",
+  "Japanese",
+  "Swahili (Kenya)",
+  "Kyrgyz",
+  "Khmer (Cambodia)",
+  "Korean",
+  "Kazakh",
+  "Lao",
+  "Sinhala (phonetic)",
+  "Lithuanian",
+  "Latvian",
+  "Arabic (Morocco)",
+  "Moldavian",
+  "Montenegrin",
+  "Macedonian",
+  "Bambara",
+  "Burmese",
+  "Mongolian",
+  "Maltese",
+  "Dhivehi",
+  "Malay (Jawi, Arabic Keyboard)",
+  "English (Nigeria)",
+  "Dutch",
+  "Norwegian",
+  "Nepali",
+  "English (New Zealand)",
+  "PC (generic)",
+  "Filipino",
+  "Urdu (Pakistan)",
+  "Polish",
+  "Portuguese",
+  "Romanian",
+  "Serbian",
+  "Russian",
+  "Swedish",
+  "Slovenian",
+  "Slovak",
+  "Wolof",
+  "Arabic (Syria)",
+  "French (Togo)",
+  "Thai",
+  "Tajik",
+  "Turkmen",
+  "Turkish",
+  "Taiwanese",
+  "Swahili (Tanzania)",
+  "Ukrainian",
+  "English (US)",
+  "Uzbek",
+  "Vietnamese",
+  "English (South Africa)"
+ ]
+}
