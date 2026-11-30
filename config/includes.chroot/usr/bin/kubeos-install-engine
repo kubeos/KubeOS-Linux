@@ -7,7 +7,8 @@
 #        disk. It reproduces exactly the layout the old Debian-installer recipe
 #        produced (its partman hook, removed with the d-i on 2026-11-30):
 #        GPT with a bios_grub area, an EFI partition and one LVM PV; VG kubeos-vg
-#        with lv-swap and lv-root; the rest of the VG left FREE on purpose, because
+#        with lv-root (no swap: Kubernetes requires it off); the rest of the VG
+#        left FREE on purpose, because
 #        kubeos-storage-init turns it into the kubeos-data thin pool at first boot.
 # SAFE   Refuses to run on the disk that carries / . Every command is logged to
 #        stdout and to /run/kubeos-installer/install.log. --dry-run prints the
@@ -33,6 +34,22 @@ SQUASH_CANDIDATES = (
 )
 
 LOG_PATH = "/run/kubeos-installer/install.log"
+
+
+def part(disk, number):
+    """The device node of partition <number> on <disk>.
+
+    SCSI/SATA/virtio disks are /dev/sda3, but a disk whose NAME ENDS IN A DIGIT
+    puts a 'p' before the partition number: /dev/nvme0n1p3, /dev/mmcblk0p1,
+    /dev/loop0p1. Concatenating the number onto the disk name produced
+    /dev/nvme0n13, which does not exist - so an NVMe machine had its disk wiped
+    and then failed at pvcreate (found in the 2026-11-30 installer audit; every
+    test so far used /dev/vda, which is why it was never hit).
+    """
+    name = os.path.basename(disk)
+    if name and name[-1].isdigit():
+        return "%sp%d" % (disk, number)
+    return "%s%d" % (disk, number)
 
 
 class Engine:
@@ -132,13 +149,51 @@ class Engine:
                 raise RuntimeError("refusing to install onto %s: it is the live "
                                    "medium this machine booted from" % self.target)
         for tool in ("sgdisk", "pvcreate", "vgcreate", "lvcreate", "mkfs.ext4",
-                     "mkfs.vfat", "mkswap", "unsquashfs", "grub-install"):
+                     "mkfs.vfat", "unsquashfs", "grub-install",
+                     "vgs", "pvs", "vgchange", "vgremove"):
             if not shutil.which(tool):
                 raise RuntimeError("missing tool: %s" % tool)
         squash = self.squashfs()
         if not squash:
             raise RuntimeError("no filesystem.squashfs found (is this the live system?)")
+        self.free_volume_group()
         self.log("target %s, live root %s" % (self.target, squash))
+
+    def free_volume_group(self):
+        """Make sure the name %s is free before anything is written.
+
+        LVM names are machine-global, not per-disk: if a volume group called
+        %s already exists - a previous KubeOS install on another disk, or the
+        leftovers of a failed attempt - `vgcreate` fails AFTER the disk has been
+        partitioned and the PV created, leaving a half-prepared disk (2026-11-30
+        audit; the builder VM had exactly such a leftover).
+
+        A VG that lives ENTIRELY on the disk we are about to wipe is removed, since
+        that disk is going anyway. A VG on any other disk is never touched: the
+        install stops and says what to do instead.
+        """ % (VG, VG)
+        try:
+            listing = subprocess.run(["pvs", "--noheadings", "-o", "pv_name,vg_name"],
+                                     capture_output=True, text=True).stdout
+        except OSError:
+            return
+        pvs_on_vg = []
+        for line in listing.splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[1] == VG:
+                pvs_on_vg.append(fields[0])
+        if not pvs_on_vg:
+            return
+        if all(pv.startswith(self.target) for pv in pvs_on_vg):
+            self.log("removing the leftover volume group %s (it lives on %s, which "
+                     "is about to be wiped)" % (VG, self.target))
+            self.run(["vgchange", "-an", VG], check=False)
+            self.run(["vgremove", "-f", VG], check=False)
+            return
+        raise RuntimeError(
+            "a volume group named %s already exists on this machine (%s), and it is "
+            "not on %s. Remove it with `vgchange -an %s && vgremove %s`, or pick "
+            "another disk" % (VG, ", ".join(pvs_on_vg), self.target, VG, VG))
 
     def squashfs(self):
         if self.squash_override:
@@ -163,25 +218,28 @@ class Engine:
         time.sleep(1)
 
     def lvm(self):
+        """One volume group, one logical volume.
+
+        There is no swap LV: Kubernetes requires swap OFF and node-setup disables
+        any swap entry it finds, so a swap volume was dead weight from the first
+        boot (user, 2026-11-30: "kubernetes wants to disable swap.. and we are
+        asking useless swap size lol"). The rest of the VG stays FREE on purpose -
+        kubeos-storage-init turns it into the pod-data thin pool.
+        """
         self.progress("Creating the volume group...")
-        swap_gib = int(self.a.get("Swap", "4") or 4)
         root_gib = int(self.a.get("Root", "32") or 32)
-        pv = self.target + "3"
-        self.log("LVM: %s -> %s, lv-swap %dG, lv-root %dG" % (pv, VG, swap_gib, root_gib))
+        pv = part(self.target, 3)
+        self.log("LVM: %s -> %s, lv-root %dG" % (pv, VG, root_gib))
         self.run(["pvcreate", "-y", "-ff", pv])
         self.run(["vgcreate", VG, pv])
-        if swap_gib > 0:
-            self.run(["lvcreate", "-y", "-L", "%dG" % swap_gib, "-n", "lv-swap", VG])
         self.run(["lvcreate", "-y", "-L", "%dG" % root_gib, "-n", "lv-root", VG])
 
     def filesystems(self):
         self.progress("Formatting the filesystems...")
-        self.log("filesystems: ext4 on lv-root, swap on lv-swap, vfat on the EFI partition")
+        self.log("filesystems: ext4 on lv-root, vfat on the EFI partition")
         self.run(["mkfs.ext4", "-q", "-F", "-L", "kubeos-root",
                   "/dev/%s/lv-root" % VG])
-        if int(self.a.get("Swap", "4") or 0) > 0:
-            self.run(["mkswap", "-L", "kubeos-swap", "/dev/%s/lv-swap" % VG])
-        self.run(["mkfs.vfat", "-F", "32", "-n", "KUBEOS-EFI", self.target + "2"])
+        self.run(["mkfs.vfat", "-F", "32", "-n", "KUBEOS-EFI", part(self.target, 2)])
 
     def mount_target(self):
         self.progress("Mounting the target...")
@@ -189,7 +247,7 @@ class Engine:
         os.makedirs("/target", exist_ok=True)
         self.run(["mount", "/dev/%s/lv-root" % VG, "/target"])
         os.makedirs("/target/boot/efi", exist_ok=True)
-        self.run(["mount", self.target + "2", "/target/boot/efi"])
+        self.run(["mount", part(self.target, 2), "/target/boot/efi"])
 
     def copy_root(self):
         self.progress("Copying data to disk...")
@@ -212,15 +270,13 @@ class Engine:
                         "127.0.1.1\t%s\n"
                         "::1\t\tlocalhost ip6-localhost ip6-loopback\n" % hostname)
 
-        # fstab: root, EFI, swap (the data pool is created at first boot)
+        # fstab: root and EFI only. No swap entry - Kubernetes requires swap off
+        # (see lvm()), and the data pool is created at first boot.
         root_uuid = self.uuid("/dev/%s/lv-root" % VG)
-        efi_uuid = self.uuid(self.target + "2")
+        efi_uuid = self.uuid(part(self.target, 2))
         lines = ["# /etc/fstab - written by the KubeOS installer",
                  "UUID=%s\t/\text4\terrors=remount-ro\t0\t1" % root_uuid,
                  "UUID=%s\t/boot/efi\tvfat\tumask=0077\t0\t1" % efi_uuid]
-        if int(self.a.get("Swap", "4") or 0) > 0:
-            lines.append("UUID=%s\tnone\tswap\tsw\t0\t0"
-                         % self.uuid("/dev/%s/lv-swap" % VG))
         self.write_file("/target/etc/fstab", "\n".join(lines) + "\n")
 
         self.write_locale()
@@ -291,10 +347,33 @@ class Engine:
         return " ".join(name.split())
 
     def write_timezone(self):
-        """The country the user picked decides the timezone, the way d-i's
-        localechooser did: country name -> ISO code (iso3166.tab) -> the first zone
-        for that code (zone.tab). Falls back to UTC, which is what the live session
-        runs in."""
+        """Write the zone the installer asked for.
+
+        The installer now offers the zones of the chosen country and the user picks
+        one, because taking the FIRST zone of the country gave a US user
+        America/New_York whatever state they were in (2026-11-30 audit). The old
+        country-derived path stays as a fallback for an answers.json written by an
+        older installer.
+        """
+        zone = (self.a.get("Timezone") or "").strip()
+        if not zone:
+            zone = self._zone_from_country()
+        if not zone:
+            zone = "UTC"
+        self.write_file("/target/etc/timezone", zone + "\n")
+        link = "/target/etc/localtime"
+        try:
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.symlink("/usr/share/zoneinfo/" + zone, link)
+            self.log("timezone: %s" % zone)
+        except OSError as exc:
+            self.log("  note: could not set /etc/localtime: %s" % exc)
+
+    def _zone_from_country(self):
+        """The first zone of the country, the way d-i's localechooser did it:
+        country name -> ISO code (iso3166.tab) -> first zone for that code
+        (zone.tab). Only used when the answers carry no explicit Timezone."""
         country = (self.a.get("Country") or "").strip()
         zone = ""
         if country:
@@ -322,17 +401,7 @@ class Engine:
                                 break
                 except OSError:
                     pass
-        if not zone:
-            zone = "UTC"
-        self.write_file("/target/etc/timezone", zone + "\n")
-        link = "/target/etc/localtime"
-        try:
-            if os.path.lexists(link):
-                os.unlink(link)
-            os.symlink("/usr/share/zoneinfo/" + zone, link)
-            self.log("timezone: %s (country %s)" % (zone, country or "not given"))
-        except OSError as exc:
-            self.log("  note: could not set /etc/localtime: %s" % exc)
+        return zone
 
     def write_network(self, hostname):
         adapter = self.a.get("Network adapter", "")
@@ -558,7 +627,16 @@ class Engine:
 
     def save_log(self):
         """Keep the install log on the new system: /run dies with the live session,
-        so after a reboot there was no evidence of what the engine did."""
+        so after a reboot there was no evidence of what the engine did.
+
+        Only when /target is really a mount. Before mount_target() it is an empty
+        directory on the LIVE root, so writing there would put the log on the USB
+        stick instead of the disk - and a failed install is exactly when this is
+        called early (2026-11-30 audit).
+        """
+        if not os.path.ismount("/target"):
+            self.log("  note: /target is not mounted; the log stays in %s" % LOG_PATH)
+            return
         try:
             os.makedirs("/target/var/log", exist_ok=True)
             with open("/target/var/log/kubeos-install.log", "w") as fh:
@@ -611,6 +689,10 @@ def main(argv):
         engine.install()
     except Exception as exc:                      # noqa: BLE001 - report, never traceback
         engine.log("FAILED: %s" % exc)
+        # A failed install must leave its evidence somewhere that survives the
+        # reboot: /run is tmpfs and the live session is gone after it. Best effort,
+        # because the failure may have happened before the target was mounted.
+        engine.save_log()
         return 1
     return 0
 
