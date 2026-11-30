@@ -6,24 +6,33 @@ is delivered with the product, because a notice nobody can read is not a notice:
 
 | Where | What |
 |---|---|
-| `LICENSE`, `NOTICE` (this repository) | KubeOS's own licence (Apache-2.0) and attribution |
+| `LICENSE`, `NOTICE` (this repository) | KubeOS's own licence (AGPL-3.0) and attribution |
 | `/usr/share/doc/kubeos-control-plane/` **in the ISO** | NOTICE + `LICENSE.kubernetes` + `LICENSE.etcd` for the vendored control-plane binaries |
 | `/usr/share/doc/*/copyright` **in the ISO** | every Debian package's own licence and copyright |
 | `/usr/share/doc/kubeos-dashboard/` **on each node** | the dashboard's `LICENSE`, `NOTICE` and `LICENSE.headlamp`, installed by the dashboard installer |
 
 ---
 
-## 1. KubeOS itself — Apache License 2.0
+## 1. KubeOS itself — GNU Affero General Public License 3.0
 
-The KubeOS distribution, its build configuration, the first-boot logic, the helper commands and
-the KubeOS dashboard are licensed under the **Apache License, Version 2.0**. The full text is in
-[`LICENSE`](../LICENSE); attribution is in [`NOTICE`](../NOTICE).
+The KubeOS platform — the distribution, its build configuration, the first-boot logic and the
+helper commands — is licensed under the **GNU Affero General Public License, Version 3.0**. The
+full text is in [`LICENSE`](../LICENSE), in the ISO at
+`/usr/share/kubeos/licences/AGPL-3.0.txt`, and at <https://www.gnu.org/licenses/agpl-3.0.html>;
+attribution is in [`NOTICE`](../NOTICE).
 
-You may use, modify and redistribute them, including commercially, provided you keep the licence
-and notices and state what you changed. There is no warranty.
+You may use, modify and redistribute it, including commercially, provided you keep the licence
+and notices, state what you changed, and — because AGPL-3.0 §13 covers software used over a
+network — offer the corresponding source to anyone who interacts with a modified version
+remotely. There is no warranty.
 
-Source: <https://github.com/skmdab/KubeOS> (ISO) and <https://github.com/skmdab/kubeos-dashboard>
-(dashboard).
+**The dashboard is a separate work and stays Apache-2.0.** It is built on Headlamp
+(Apache-2.0), so it cannot be relicensed; its notices travel with it in
+`/usr/share/doc/kubeos-dashboard/`. Apache-2.0 code may be combined with AGPL-3.0 code, which is
+why the two can ship together.
+
+Source: <https://github.com/kubeos/KubeOS-Linux> (ISO) and
+<https://github.com/kubeos/kubeos-dashboard> (dashboard).
 
 ---
 

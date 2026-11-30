@@ -1,8 +1,14 @@
 KubeOS
 Copyright 2026 KubeOS contributors
 
-KubeOS is licensed under the Apache License, Version 2.0. The licence text is in the
-LICENSE file next to this one.
+KubeOS is free software.
+
+  Platform (build, first-boot, CLI)   AGPL-3.0    (LICENSE, this repository)
+  Dashboard (Headlamp-based)          Apache-2.0  (its own repository and notices)
+  Debian packages                     their own licences
+
+The full AGPL-3.0 text is in the LICENSE file next to this one, and on every installed
+node at /usr/share/kubeos/licences/AGPL-3.0.txt.
 
 KubeOS is not affiliated with, endorsed by, or sponsored by the Kubernetes project, the
 Cloud Native Computing Foundation, the Debian project, or the Headlamp maintainers. The
@@ -14,10 +20,10 @@ What KubeOS builds and ships
 The ISO contains three kinds of software, and their notices travel with them:
 
   * this project's own work - the build hooks, the first-boot scripts and the helper
-    commands, licensed Apache-2.0 under LICENSE;
-  * the KubeOS dashboard (Headlamp plus the KubeOS gateway, console and plugin) - its
-    own notices are installed on every node in /usr/share/doc/kubeos-dashboard/ when
-    the dashboard is installed;
+    commands, licensed AGPL-3.0 under LICENSE;
+  * the KubeOS dashboard (Headlamp plus the KubeOS gateway, console and plugin) - it stays
+    Apache-2.0, and its notices are installed on every node in
+    /usr/share/doc/kubeos-dashboard/ when the dashboard is installed;
   * Debian packages, and the control-plane binaries vendored into the image. Those carry
     their own copyright files: /usr/share/doc/*/copyright for packages, and
     /usr/share/doc/kubeos-control-plane/ for the vendored Kubernetes and etcd binaries.
