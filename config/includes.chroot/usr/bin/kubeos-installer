@@ -1,0 +1,1316 @@
+#!/usr/bin/env python3
+# KubeOS installer - the framebuffer UI.
+#
+# WHEN   Started on the live image when the "KubeOS Install" boot entry is chosen
+#        (kubeos.install=1 on the kernel command line; see kubeos-installer.service).
+# WHY    Debian's installer asks one question per screen and cannot show a form.
+#        KubeOS wants the whole network setup on one page and the whole disk
+#        layout on another, in the KubeOS palette, so this draws its own UI on
+#        the framebuffer: no X, no Wayland, no browser, no GTK.
+# SAFE   It writes /run/kubeos-installer/answers.json and, on the review page,
+#        runs kubeos-install-engine. Nothing else touches a disk.
+#
+# Colours are the exact values from kubeos.in (assets/style.css :root) and the
+# dashboard theme, so the installer matches the rest of the product.
+
+import fcntl
+import glob
+import json
+import mmap
+import os
+import re
+import select
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+# ---------------------------------------------------------------- palette ----
+LIME = (163, 240, 0)
+LIME_GLOW = (150, 255, 40)
+LIME_BRIGHT = (196, 255, 46)
+LIME_SOFT = (219, 255, 122)
+LIME_DEEP = (99, 196, 0)
+BG = (5, 11, 5)
+PANEL = (11, 20, 11)
+RAISED = (15, 24, 15)
+TEXT = (244, 255, 232)
+BODY = (232, 242, 220)
+MUTED = (138, 154, 126)
+DIM = (110, 125, 100)
+LINE = (26, 40, 18)
+RED = (255, 120, 90)
+
+# Basic shape check for the optional administrator address: something@something.tld.
+# No verification mail is ever sent - the address is a local "send alerts to" setting.
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+ASSETS = os.environ.get("KUBEOS_INSTALLER_ASSETS", "/usr/share/kubeos/installer")
+FONT_DIR = "/usr/share/fonts/truetype/dejavu"
+FONT_SANS = os.path.join(FONT_DIR, "DejaVuSans.ttf")
+FONT_BOLD = os.path.join(FONT_DIR, "DejaVuSans-Bold.ttf")
+FONT_MONO = os.path.join(FONT_DIR, "DejaVuSansMono.ttf")
+
+
+def font(path, size):
+    try:
+        return ImageFont.truetype(path, size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+# ------------------------------------------------------------ framebuffer ----
+FBIOGET_VSCREENINFO = 0x4600
+FBIOGET_FSCREENINFO = 0x4602
+KDSETMODE = 0x4B3A
+KD_GRAPHICS = 0x1
+
+
+def ioctl_buf(fd, request, size):
+    return fcntl.ioctl(fd, request, b"\0" * size)
+
+
+class Framebuffer:
+    """The display: /dev/fb0, whatever resolution and depth the machine gives us."""
+
+    def __init__(self, path="/dev/fb0"):
+        self.fd = os.open(path, os.O_RDWR)
+        var = ioctl_buf(self.fd, FBIOGET_VSCREENINFO, 160)
+        self.width, self.height = struct.unpack_from("II", var, 0)
+        self.bpp = struct.unpack_from("I", var, 24)[0]
+        self.red_off = struct.unpack_from("I", var, 32)[0]
+        fix = ioctl_buf(self.fd, FBIOGET_FSCREENINFO, 128)
+        self.line_length = struct.unpack_from("I", fix, 48)[0]
+        self.smem_len = struct.unpack_from("I", fix, 24)[0]
+        self.mm = mmap.mmap(self.fd, self.smem_len, mmap.MAP_SHARED,
+                            mmap.PROT_READ | mmap.PROT_WRITE)
+
+    def blit(self, img):
+        if img.size != (self.width, self.height):
+            img = img.resize((self.width, self.height))
+        if self.bpp == 32:
+            raw = img.convert("RGB").tobytes("raw", "BGRX" if self.red_off == 16 else "RGBX")
+            stride = self.width * 4
+        elif self.bpp == 24:
+            raw = img.convert("RGB").tobytes("raw", "BGR")
+            stride = self.width * 3
+        elif self.bpp == 16:
+            raw = img.convert("RGB").tobytes("raw", "BGR;16")
+            stride = self.width * 2
+        else:
+            # Never fail silently: a framebuffer we cannot write is a blank screen
+            # and no clue why (2026-11-28).
+            raise RuntimeError("unsupported framebuffer depth: %d bpp" % self.bpp)
+        if stride == self.line_length:
+            self.mm.seek(0)
+            self.mm.write(raw)
+        else:
+            for y in range(self.height):
+                self.mm.seek(y * self.line_length)
+                self.mm.write(raw[y * stride:(y + 1) * stride])
+
+
+class Console:
+    """Puts the virtual terminal in graphics mode so the kernel console stops
+    drawing over the framebuffer, and restores it on the way out."""
+
+    def __init__(self, tty="/dev/tty1"):
+        self.fd = None
+        try:
+            self.fd = os.open(tty, os.O_RDWR)
+        except OSError:
+            pass
+
+    def mode(self, graphics):
+        if self.fd is None:
+            return
+        try:
+            fcntl.ioctl(self.fd, KDSETMODE, KD_GRAPHICS if graphics else 0)
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------------ input ----
+KEY_ESC = 1
+KEY_BACKSPACE = 14
+KEY_TAB = 15
+KEY_ENTER = 28
+KEY_LEFTSHIFT = 42
+KEY_RIGHTSHIFT = 54
+KEY_SPACE = 57
+KEY_UP = 103
+KEY_LEFT = 105
+KEY_RIGHT = 106
+KEY_DOWN = 108
+KEY_DELETE = 111
+BTN_LEFT = 0x110
+REL_X, REL_Y = 0, 1
+ABS_X, ABS_Y = 0, 1
+EVIOCGABS = 0x80184540          # _IOR('E', 0x40 + axis, struct input_absinfo)
+
+LETTERS = {16: "q", 17: "w", 18: "e", 19: "r", 20: "t", 21: "y", 22: "u", 23: "i",
+           24: "o", 25: "p", 30: "a", 31: "s", 32: "d", 33: "f", 34: "g", 35: "h",
+           36: "j", 37: "k", 38: "l", 44: "z", 45: "x", 46: "c", 47: "v", 48: "b",
+           49: "n", 50: "m"}
+DIGITS = {2: "1", 3: "2", 4: "3", 5: "4", 6: "5", 7: "6", 8: "7", 9: "8", 10: "9", 11: "0"}
+SHIFTED = {2: "!", 3: "@", 4: "#", 5: "$", 6: "%", 7: "^", 8: "&", 9: "*", 10: "(",
+           11: ")", 12: "_", 13: "+", 26: "{", 27: "}", 39: ":", 40: '"', 41: "~",
+           43: "|", 51: "<", 52: ">", 53: "?"}
+PLAIN = {12: "-", 13: "=", 26: "[", 27: "]", 39: ";", 40: "'", 41: "`", 43: "\\",
+         51: ",", 52: ".", 53: "/"}
+
+
+class Input:
+    """Keyboard and mouse, from every /dev/input/event* the machine exposes."""
+
+    def __init__(self):
+        self.fds = []
+        self.abs_range = {}
+        for path in sorted(glob.glob("/dev/input/event*")):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            self.fds.append(fd)
+            for axis in (ABS_X, ABS_Y):
+                try:
+                    info = ioctl_buf(fd, EVIOCGABS + axis, 24)
+                    _, lo, hi = struct.unpack_from("iii", info, 0)
+                    if hi > lo:
+                        self.abs_range[(fd, axis)] = (lo, hi)
+                except OSError:
+                    pass
+        self.shift = False
+
+    def events(self):
+        """Returns a list of ("key", code) / ("move", dx, dy) / ("abs", x, y) /
+        ("click",) tuples."""
+        out = []
+        if not self.fds:
+            return out
+        ready, _, _ = select.select(self.fds, [], [], 0.01)
+        for fd in ready:
+            try:
+                data = os.read(fd, 24 * 128)
+            except OSError:
+                continue
+            for off in range(0, len(data) - 23, 24):
+                _, _, etype, code, value = struct.unpack_from("llHHi", data, off)
+                if etype == 1:                       # EV_KEY
+                    if code in (KEY_LEFTSHIFT, KEY_RIGHTSHIFT):
+                        self.shift = value != 0
+                    elif code == BTN_LEFT:
+                        if value == 1:
+                            out.append(("click",))
+                    elif value in (1, 2):
+                        # 1 = press, 2 = autorepeat. The kernel sends 2 while a key
+                        # is held; ignoring it made a held arrow key move the
+                        # selection once per press instead of continuously (user,
+                        # 2026-11-28: "continuous press not moving continuous
+                        # selection").
+                        out.append(("key", code))
+                elif etype == 2 and code in (REL_X, REL_Y):   # EV_REL
+                    out.append(("move", value, 0) if code == REL_X
+                               else ("move", 0, value))
+                elif etype == 3 and code in (ABS_X, ABS_Y):   # EV_ABS (tablet)
+                    rng = self.abs_range.get((fd, code))
+                    if rng:
+                        lo, hi = rng
+                        out.append(("abs", code, (value - lo) / max(1, hi - lo)))
+        return out
+
+    def char(self, code):
+        if code in LETTERS:
+            return LETTERS[code].upper() if self.shift else LETTERS[code]
+        if code in DIGITS:
+            return SHIFTED.get(code, DIGITS[code]) if self.shift else DIGITS[code]
+        if code in PLAIN:
+            return SHIFTED.get(code, PLAIN[code]) if self.shift else PLAIN[code]
+        if code == KEY_SPACE:
+            return " "
+        return ""
+
+
+# ---------------------------------------------------------------- widgets ----
+class Field:
+    def __init__(self, label, kind="text", value="", options=None, masked=False,
+                 hint="", values=None, readonly=False):
+        self.label = label
+        self.readonly = readonly    # computed by the page, never typed into
+        self.kind = kind            # "text" | "select"
+        self.value = value
+        self.options = options or []
+        self.values = values or []  # what a select stores (defaults to the label)
+        self.index = 0
+        self.masked = masked
+        self.hint = hint
+        self.sel_all = False        # text: the whole value is selected
+        self.caret = len(value)     # text: where the next character goes
+
+    def shown(self):
+        if self.kind == "select":
+            return self.options[self.index] if self.options else ""
+        if self.masked:
+            return "*" * len(self.value)
+        return self.value
+
+    def answer(self):
+        """What goes into answers.json. For a masked field that is the REAL value,
+        never the asterisks drawn on screen: the engine used to receive "******" as
+        the root password, so no install ever had a working console login (user,
+        2026-11-29: "fk it not taking root password")."""
+        if self.kind == "select":
+            return self.values[self.index] if self.values else self.shown()
+        return self.value
+
+    def focus(self):
+        """A text field starts fully selected, so typing replaces the default; the
+        first arrow key drops the selection and puts the caret where the user
+        asked, which is how every other installer behaves."""
+        if self.kind == "text":
+            self.sel_all = True
+            self.caret = len(self.value)
+
+    def type_char(self, ch):
+        if self.kind != "text" or self.readonly:
+            return
+        if self.sel_all:
+            self.value = ch
+            self.caret = 1
+            self.sel_all = False
+        else:
+            self.value = self.value[:self.caret] + ch + self.value[self.caret:]
+            self.caret += 1
+
+    def backspace(self):
+        if self.kind != "text" or self.readonly:
+            return
+        if self.sel_all:
+            self.value = ""
+            self.caret = 0
+            self.sel_all = False
+        elif self.caret > 0:
+            self.value = self.value[:self.caret - 1] + self.value[self.caret:]
+            self.caret -= 1
+
+    def delete(self):
+        if self.kind != "text" or self.readonly:
+            return
+        if self.sel_all:
+            self.value = ""
+            self.caret = 0
+            self.sel_all = False
+        elif self.caret < len(self.value):
+            self.value = self.value[:self.caret] + self.value[self.caret + 1:]
+
+    def left(self):
+        if self.kind != "text":
+            return
+        if self.sel_all:
+            self.sel_all = False
+            self.caret = 0
+        else:
+            self.caret = max(0, self.caret - 1)
+
+    def right(self):
+        if self.kind != "text":
+            return
+        if self.sel_all:
+            self.sel_all = False
+            self.caret = len(self.value)
+        else:
+            self.caret = min(len(self.value), self.caret + 1)
+
+    def clear(self):
+        if self.kind == "text":
+            self.value = ""
+            self.caret = 0
+            self.sel_all = False
+
+
+class Button:
+    def __init__(self, label, action, primary=False):
+        self.label = label
+        self.action = action
+        self.primary = primary
+
+
+class Screen:
+    def __init__(self, title, subtitle, fields, buttons=None, note=""):
+        self.title = title
+        self.subtitle = subtitle
+        self.fields = fields
+        self.buttons = buttons or []
+        self.note = note
+
+
+# --------------------------------------------------------------- the app ----
+def gradient_bar(width, height, radius, top_colour, bottom_colour, mid_colour=None):
+    """A rounded bar with a vertical gradient, so it reads as a solid object
+    instead of a flat rectangle. With mid_colour it is a three-stop ramp: light at
+    the top, the accent in the middle, dark at the bottom."""
+    width, height = max(1, width), max(1, height)
+    mid = mid_colour or top_colour
+    strip = Image.new("RGB", (1, height))
+    for y in range(height):
+        f = y / max(1, height - 1)
+        if f < 0.5:
+            a, b, g = top_colour, mid, f / 0.5
+        else:
+            a, b, g = mid, bottom_colour, (f - 0.5) / 0.5
+        strip.putpixel((0, y), tuple(int(a[i] + (b[i] - a[i]) * g) for i in range(3)))
+    grad = strip.resize((width, height))
+    mask = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, width - 1, height - 1],
+                                           radius=radius, fill=255)
+    return grad, mask
+
+
+def site_background(width, height):
+    """The kubeos.in background: a lime glow at the top centre and the faint grid
+    the site masks into it. Built once and reused, because the blur is slow."""
+    img = Image.new("RGB", (width, height), BG)
+
+    # hero::after - radial lime glow, rgba(163,240,0,.13), blurred
+    glow = Image.new("L", (width, height), 0)
+    gd = ImageDraw.Draw(glow)
+    cx, cy = width // 2, -int(height * 0.30)
+    rx, ry = int(width * 0.42), int(height * 0.42)
+    gd.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=20)
+    glow = glow.filter(ImageFilter.GaussianBlur(max(24, width // 26)))
+    img.paste(Image.new("RGB", (width, height), LIME), (0, 0), glow)
+
+    # hero::before - 56 px grid in rgba(163,240,0,.055), masked to the top
+    grid = Image.new("L", (width, height), 0)
+    gd = ImageDraw.Draw(grid)
+    step = 56
+    for x in range(0, width, step):
+        gd.line([(x, 0), (x, height)], fill=14)
+    for y in range(0, height, step):
+        gd.line([(0, y), (width, y)], fill=14)
+    mask = Image.new("L", (width, height), 0)
+    md = ImageDraw.Draw(mask)
+    md.ellipse([cx - int(width * 0.39), cy - int(height * 0.31),
+                cx + int(width * 0.39), cy + int(height * 0.31)], fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(max(30, width // 30)))
+    grid = Image.composite(grid, Image.new("L", (width, height), 0), mask)
+    img.paste(Image.new("RGB", (width, height), LIME), (0, 0), grid)
+    return img
+
+
+class Installer:
+    def __init__(self, fb=None, demo=False):
+        self.fb = fb
+        self.demo = demo
+        self.input = Input() if fb else None
+        self.page = 0
+        self.focus = 0              # index into fields + buttons
+        self.dropdown = None        # {"field": i, "index": j}
+        self.mouse = [0, 0]
+        self.hit = []               # (rect, kind, payload) built while drawing
+        self.screens = self.build_screens()
+        self.message = ""
+        self.installing = False
+        self.progress = []
+        self.done = False
+        self.failed = False
+        self.reboot_at = None       # when a successful install reboots by itself
+        self.step_no = 0
+        self.step_total = 8
+        self.step_label = "Starting"
+        self._bg = None
+        self._mark = None
+
+    # -- data the screens offer ------------------------------------------------
+    @staticmethod
+    def live_medium_disk():
+        """The disk the live system booted from. On a live-boot system / is an
+        overlay, so `findmnt /` cannot name it - but the medium is mounted, and
+        installing onto it would destroy the running system mid-install."""
+        for path in ("/run/live/medium", "/lib/live/mount/medium",
+                     "/run/live/rootfs"):
+            if not os.path.exists(path):
+                continue
+            src = subprocess.run(["findmnt", "-n", "-o", "SOURCE", path],
+                                 capture_output=True, text=True).stdout.strip()
+            if not src:
+                continue
+            parent = subprocess.run(["lsblk", "-no", "PKNAME", src],
+                                    capture_output=True, text=True).stdout.strip()
+            if parent:
+                return "/dev/" + parent
+        return ""
+
+    @staticmethod
+    def adapters(demo=False):
+        if demo:
+            return ["enp1s0  Ethernet", "wlxccd29b38f7aa  Wi-Fi"]
+        found = []
+        skip = ("lo", "docker", "veth", "virbr", "vnet", "tun", "tap", "br-", "dummy")
+        for name in sorted(os.listdir("/sys/class/net")):
+            if name.startswith(skip):
+                continue
+            base = os.path.join("/sys/class/net", name)
+            # Name and kind only: the MAC address and the "up" state were noise in
+            # a field that exists to pick an adapter (user, 2026-11-29).
+            kind = "Wi-Fi" if os.path.isdir(os.path.join(base, "wireless")) else "Ethernet"
+            found.append("%s  %s" % (name, kind))
+        return found or ["no network adapter found"]
+
+    @staticmethod
+    def current_network():
+        """The live session's own address, gateway and DNS. The network page used to
+        start from a hardcoded 192.168.1.50/24, so an install on any other network
+        produced a node with no connectivity - and the first boot then sat in
+        node-setup's retry loop with nothing on the console (user, 2026-11-29)."""
+        cidr = gateway = dns = ""
+        try:
+            route = subprocess.run(["ip", "-4", "route", "get", "1.1.1.1"],
+                                   capture_output=True, text=True).stdout.split()
+            dev = route[route.index("dev") + 1] if "dev" in route else ""
+            if "via" in route:
+                gateway = route[route.index("via") + 1]
+            if dev:
+                addr = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", dev],
+                                      capture_output=True, text=True).stdout
+                for word in addr.split():
+                    if "/" in word and word.split("/")[0].count(".") == 3:
+                        cidr = word
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            with open("/etc/resolv.conf") as fh:
+                for line in fh:
+                    if line.startswith("nameserver"):
+                        dns = line.split()[1]
+                        break
+        except (OSError, IndexError):
+            pass
+        return cidr, gateway, dns
+
+    @staticmethod
+    def disks(demo=False):
+        if demo:
+            return ["/dev/nvme0n1  232.9 GiB  Sample NVMe SSD",
+                    "/dev/sda  931.5 GiB  Sample SATA SSD"]
+        found = []
+        for name in sorted(os.listdir("/sys/block")):
+            if not (name.startswith("sd") or name.startswith("nvme")
+                    or name.startswith("vd") or name.startswith("hd")):
+                continue
+            base = os.path.join("/sys/block", name)
+            try:
+                sectors = int(open(os.path.join(base, "size")).read())
+            except (OSError, ValueError):
+                continue
+            gib = sectors * 512 / (1024 ** 3)
+            try:
+                model = open(os.path.join(base, "device/model")).read().strip()
+            except OSError:
+                model = ""
+            found.append("/dev/%s  %.1f GiB  %s" % (name, gib, model))
+        live = Installer.live_medium_disk()
+        if live:
+            found = [d for d in found if not d.startswith(live + " ")]
+        return found or ["no disk found"]
+
+    @staticmethod
+    def lists():
+        """The full language, country and keyboard lists, shipped as data so the
+        installer offers what every other distribution offers."""
+        try:
+            with open(os.path.join(ASSETS, "lists.json")) as fh:
+                data = json.load(fh)
+            return data
+        except (OSError, ValueError):
+            return {"languages": [{"name": "English", "locale": "en_US"}],
+                    "countries": ["India"], "layouts": ["us"]}
+
+    def build_screens(self):
+        data = self.lists()
+        langs = [l["name"] for l in data["languages"]]
+        lang_values = [l["locale"] for l in data["languages"]]
+        countries = data["countries"]
+        layouts = data["layouts"]
+        layout_names = data.get("layout_names") or layouts
+        net_cidr, net_gw, net_dns = self.current_network()
+
+        lang_field = Field("Language", "select", options=langs, values=lang_values)
+        if "English" in langs:
+            lang_field.index = langs.index("English")
+        country_field = Field("Country", "select", options=countries)
+        if "India" in countries:
+            country_field.index = countries.index("India")
+        layout_field = Field("Keyboard layout", "select", options=layout_names,
+                             values=layouts)
+        if "us" in layouts:
+            layout_field.index = layouts.index("us")
+
+        return [
+            Screen("Language and keyboard",
+                   "Everything on this page is what the installed system will use.",
+                   [lang_field, country_field, layout_field],
+                   [Button("Back", "back"), Button("Next", "next", primary=True)]),
+            Screen("Network",
+                   "Pick the adapter that carries the node address, then fill in the address.",
+                   [Field("Network adapter", "select",
+                          options=self.adapters(self.demo)),
+                    Field("Address / CIDR", "text", net_cidr or "192.168.1.50/24",
+                          hint="the node's fixed address, with its prefix"),
+                    Field("Gateway", "text", net_gw or "192.168.1.1"),
+                    Field("DNS server", "text", net_dns or "1.1.1.1"),
+                    Field("Hostname", "text", "kubeos")],
+                   [Button("Back", "back"), Button("Next", "next", primary=True)]),
+            Screen("Account",
+                   "KubeOS is a root-only appliance: one password, and an address for alerts.",
+                   [Field("Root password", "text", masked=True),
+                    Field("Repeat password", "text", masked=True),
+                    Field("Email address", "text", "",
+                          hint="optional: where this node sends its own alerts")],
+                   [Button("Back", "back"), Button("Next", "next", primary=True)]),
+            Screen("Disk layout",
+                   "Pick the disk, then the sizes. Sizes are in GiB.",
+                   [Field("Disk", "select", options=self.disks(self.demo)),
+                    Field("Swap", "text", "4"),
+                    Field("Root", "text", "32"),
+                    Field("Minfree", "text", "8", hint="space kept unused on the disk"),
+                    Field("Data", "text", "", readonly=True,
+                          hint="what is left for pods and container images")],
+                   [Button("Back", "back"), Button("Next", "next", primary=True)]),
+            Screen("Review",
+                   "Check everything. Nothing has been written to disk yet.",
+                   [],
+                   [Button("Back", "back"), Button("Install", "install", primary=True)]),
+        ]
+
+    # -- navigation ------------------------------------------------------------
+    def screen(self):
+        return self.screens[self.page]
+
+    def items(self):
+        """Fields first, then buttons - the order Tab walks through."""
+        return list(self.screen().fields) + list(self.screen().buttons)
+
+    def move(self, delta):
+        n = len(self.items())
+        if n:
+            self.focus = (self.focus + delta) % n
+            self.focus_changed()
+
+    def focus_changed(self):
+        items = self.items()
+        if 0 <= self.focus < len(items) and isinstance(items[self.focus], Field):
+            items[self.focus].focus()
+
+    def set_focus(self, index):
+        self.focus = index
+        self.focus_changed()
+
+    def focused_field(self):
+        items = self.items()
+        if 0 <= self.focus < len(items) and isinstance(items[self.focus], Field):
+            return items[self.focus]
+        return None
+
+    def change(self, delta):
+        f = self.focused_field()
+        if f and f.kind == "select" and f.options:
+            f.index = (f.index + delta) % len(f.options)
+
+    def open_dropdown(self):
+        f = self.focused_field()
+        if f and f.kind == "select" and f.options:
+            rect = None
+            for r, kind, payload in self.hit:
+                if kind == "field" and payload == self.focus:
+                    rect = r
+            self.dropdown = {"field": self.focus, "index": f.index, "rect": rect}
+
+    def close_dropdown(self, pick=False):
+        if not self.dropdown:
+            return
+        if pick:
+            items = self.items()
+            f = items[self.dropdown["field"]]
+            f.index = self.dropdown["index"]
+        self.dropdown = None
+
+    def next_page(self):
+        err = self.validate()
+        if err:
+            self.message = err
+            return
+        if self.page < len(self.screens) - 1:
+            self.page += 1
+            self.set_focus(0)
+            self.message = ""
+
+    def prev_page(self):
+        if self.page > 0:
+            self.page -= 1
+            self.set_focus(0)
+            self.message = ""
+
+    def refresh_disk_data(self):
+        """The Data field is computed, never typed: it is what is left of the disk
+        after swap, root and the space kept free. It used to show the literal word
+        "rest" (user, 2026-11-28: "it shows hardcoded rest, instead of showing
+        remaining space of vg in the field")."""
+        # Find the disk page by title, not by the current page: answers() must be
+        # able to compute it even when the user is on the review page.
+        s = None
+        for screen in self.screens:
+            if screen.title.startswith("Disk"):
+                s = screen
+                break
+        if s is None:
+            return
+        try:
+            parts = s.fields[0].shown().split()
+            gib = float(parts[1])
+            swap = int(s.fields[1].value or 0)
+            root = int(s.fields[2].value or 0)
+            minfree = int(s.fields[3].value or 0)
+        except (ValueError, IndexError):
+            return
+        # the bios_grub and EFI partitions sit outside the VG
+        left = gib - swap - root - minfree - 0.5
+        s.fields[4].value = "%d" % max(0, int(left))
+
+    def validate(self):
+        s = self.screen()
+        if s.title.startswith("Network"):
+            ip = s.fields[1].value
+            if "/" not in ip:
+                return "Address must include the prefix, for example 192.168.1.50/24"
+            if not s.fields[4].value.strip():
+                return "Hostname cannot be empty"
+        if s.title.startswith("Account"):
+            pw, again = s.fields[0].value, s.fields[1].value
+            if len(pw) < 6:
+                return "Root password must be at least 6 characters"
+            if pw != again:
+                return "The two passwords do not match"
+            # The administrator address is OPTIONAL: it is only where this node
+            # sends its own alerts, not an account. Basic format check only, no
+            # verification mail (user, 2026-11-29).
+            email = s.fields[2].value.strip()
+            if email and not EMAIL_RE.match(email):
+                return "The email address does not look right (or leave it empty)"
+        if s.title.startswith("Disk"):
+            for f in s.fields[1:]:
+                if not f.readonly and not f.value.isdigit():
+                    return "%s must be a whole number of GiB" % f.label
+        return ""
+
+    def answers(self):
+        # The Data field is computed while the disk page is drawn; make sure it is
+        # current even if answers() is called without a render in between.
+        self.refresh_disk_data()
+        data = {}
+        for s in self.screens:
+            for f in s.fields:
+                data[f.label] = f.answer()
+        return data
+
+    # -- actions ---------------------------------------------------------------
+    def activate(self):
+        items = self.items()
+        if not (0 <= self.focus < len(items)):
+            return
+        item = items[self.focus]
+        if isinstance(item, Button):
+            self.do(item.action)
+        elif item.kind == "select":
+            self.open_dropdown()
+
+    def do(self, action):
+        if action == "back":
+            self.prev_page()
+        elif action == "next":
+            self.next_page()
+        elif action == "install":
+            self.start_install()
+
+    # -- drawing ---------------------------------------------------------------
+    def header(self, d, width, height, pad, counter=""):
+        # the site's own wordmark, so the lime gradient and glow are exactly its
+        mark = self.wordmark(max(220, width // 5))
+        if mark is not None:
+            d._image.paste(mark, ((width - mark.width) // 2, pad - 8), mark)
+            mark_h = mark.height
+        else:
+            f_mark = font(FONT_BOLD, max(26, height // 26))
+            gap = max(2, width // 400)
+            mark_w = sum(d.textlength(ch, font=f_mark) for ch in "KUBEOS") + gap * 5
+            x = (width - mark_w) / 2
+            for ch in "KUBEOS":
+                d.text((x, pad - 6), ch, font=f_mark, fill=LIME_GLOW)
+                x += d.textlength(ch, font=f_mark) + gap
+            mark_h = f_mark.size
+        f_small = font(FONT_MONO, max(9, height // 76))
+        if counter:
+            d.text((width - pad - d.textlength(counter, font=f_small), pad),
+                   counter, font=f_small, fill=DIM)
+        d.line([(pad, pad + mark_h + 10), (width - pad, pad + mark_h + 10)],
+               fill=LINE, width=1)
+        return pad + mark_h + 34
+
+    def draw_cursor(self, d):
+        x, y = int(round(self.mouse[0])), int(round(self.mouse[1]))
+        s = 1.15                                  # medium: 1.8 was a huge arrow
+        pts = [(0, 0), (0, 17), (4.5, 13), (7.5, 20), (10.5, 18.5), (7.5, 12),
+               (13, 12)]
+        d.polygon([(x + px * s, y + py * s) for px, py in pts],
+                  fill=TEXT, outline=BG)
+
+    def wordmark(self, target_w):
+        if self._mark is None:
+            try:
+                img = Image.open(os.path.join(ASSETS, "wordmark.png")).convert("RGBA")
+                ratio = target_w / img.width
+                self._mark = img.resize((target_w, max(1, int(img.height * ratio))),
+                                        Image.LANCZOS)
+            except OSError:
+                self._mark = False
+        return self._mark or None
+
+    def background(self, width, height):
+        if self._bg is None or self._bg.size != (width, height):
+            self._bg = site_background(width, height)
+        return self._bg.copy()
+
+    def render(self, width, height):
+        img = self.background(width, height)
+        d = ImageDraw.Draw(img)
+        pad = max(28, width // 40)
+        self.hit = []
+        top = self.header(d, width, height, pad,
+                          "%d / %d" % (self.page + 1, len(self.screens)))
+
+        s = self.screen()
+        self.refresh_disk_data()
+        # Smaller type all over (user, 2026-11-29: "all over installer reduce font
+        # size to small.. and in inside all fields font size also.. and main
+        # headline titles also").
+        f_title = font(FONT_BOLD, max(17, height // 40))
+        f_body = font(FONT_SANS, max(11, height // 60))
+        f_label = font(FONT_MONO, max(8, height // 80))
+        f_value = font(FONT_SANS, max(11, height // 56))
+
+        d.text((pad, top), s.title, font=f_title, fill=TEXT)
+        d.text((pad, top + f_title.size + 8), s.subtitle, font=f_body, fill=MUTED)
+        y = top + f_title.size + f_body.size + 30
+
+        if s.fields:
+            row_h = max(46, height // 16)
+            for i, f in enumerate(s.fields):
+                focused = i == self.focus
+                d.text((pad, y), f.label.upper(), font=f_label,
+                       fill=LIME if focused else DIM)
+                box_y = y + f_label.size + 5
+                box_h = row_h - f_label.size - 11
+                rect = [pad, box_y, width - pad, box_y + box_h]
+                d.rounded_rectangle(rect, radius=8, fill=RAISED,
+                                    outline=LIME if focused else LINE,
+                                    width=2 if focused else 1)
+                self.hit.append((rect, "field", i))
+                text = f.shown()
+                if f.kind == "text" and f.sel_all and focused:
+                    # show the selection, so it is obvious typing replaces it
+                    tw = d.textlength(text, font=f_value)
+                    d.rectangle([pad + 10, box_y + 6, pad + 16 + tw, box_y + box_h - 6],
+                                fill=LIME_DEEP)
+                d.text((pad + 14, box_y + (box_h - f_value.size) // 2), text,
+                       font=f_value, fill=TEXT if text else DIM)
+                if f.kind == "text" and focused and not f.sel_all:
+                    # a blinking caret where the next character will land
+                    if int(time.time() * 2) % 2 == 0:
+                        shown = f.shown()
+                        cx = pad + 14 + d.textlength(shown[:f.caret], font=f_value)
+                        d.rectangle([cx, box_y + 7, cx + 2, box_y + box_h - 7],
+                                    fill=LIME_BRIGHT)
+                if f.hint and focused:
+                    hw = d.textlength(f.hint, font=f_label)
+                    vw = d.textlength(text, font=f_value)
+                    if vw + hw + 80 < (width - 2 * pad):
+                        d.text((width - pad - 14 - hw,
+                                box_y + (box_h - f_label.size) // 2),
+                               f.hint, font=f_label, fill=DIM)
+                y += row_h
+        else:
+            f_mono = font(FONT_MONO, max(9, height // 72))
+            for s2 in self.screens[:-1]:
+                d.text((pad, y), s2.title.upper(), font=f_label, fill=LIME)
+                y += f_label.size + 6
+                for f in s2.fields:
+                    d.text((pad + 8, y), f.label, font=f_mono, fill=MUTED)
+                    if f.masked:
+                        val = "(set)" if f.value else "(not set)"
+                    else:
+                        # selects show their label ("English (US)"), not the code
+                        # that gets stored ("us")
+                        val = f.shown() if f.kind == "select" else f.answer()
+                    d.text((pad + max(220, width // 3), y), val, font=f_mono, fill=BODY)
+                    y += f_mono.size + 6
+                y += 8
+
+        # buttons, bottom right
+        f_btn = font(FONT_BOLD, max(11, height // 60))
+        bx = width - pad
+        by = height - pad - max(34, height // 22)
+        bh = max(34, height // 22)
+        for i in range(len(s.buttons) - 1, -1, -1):
+            b = s.buttons[i]
+            bw = max(110, int(d.textlength(b.label, font=f_btn)) + 44)
+            rect = [bx - bw, by, bx, by + bh]
+            focused = (len(s.fields) + i) == self.focus
+            if b.primary:
+                grad, mask = gradient_bar(rect[2] - rect[0], rect[3] - rect[1], 8,
+                                          LIME_SOFT, LIME_DEEP, LIME)
+                img.paste(grad, (rect[0], rect[1]), mask)
+                d.rounded_rectangle(rect, radius=8,
+                                    outline=LIME_BRIGHT if focused else LIME_DEEP,
+                                    width=2 if focused else 1)
+                fg = BG
+            else:
+                d.rounded_rectangle(rect, radius=8, fill=RAISED,
+                                    outline=LIME_BRIGHT if focused else LINE,
+                                    width=2 if focused else 1)
+                fg = TEXT
+            d.text((rect[0] + (bw - d.textlength(b.label, font=f_btn)) / 2,
+                    by + (bh - f_btn.size) // 2), b.label, font=f_btn, fill=fg)
+            self.hit.append((rect, "button", b.action))
+            bx -= bw + 12
+
+        # dropdown overlay, drawn last so it covers the fields
+        if self.dropdown:
+            f = s.fields[self.dropdown["field"]]
+            f_dd = font(FONT_SANS, max(11, height // 56))
+            item_h = f_dd.size + 16
+            visible = min(len(f.options), max(4, (height - 3 * pad) // item_h))
+            start = max(0, min(self.dropdown["index"] - visible // 2,
+                               len(f.options) - visible))
+            dh = visible * item_h + 8
+            anchor = self.dropdown.get("rect")
+            if anchor:
+                dy = anchor[3] + 4
+                if dy + dh > height - pad - 40:
+                    dy = max(pad + 40, anchor[1] - dh - 4)
+            else:
+                dy = top + 90
+            rect = [pad, dy, width - pad, dy + dh]
+            d.rounded_rectangle(rect, radius=10, fill=PANEL, outline=LIME, width=2)
+            for n in range(visible):
+                idx = start + n
+                iy = dy + 4 + n * item_h
+                if idx == self.dropdown["index"]:
+                    d.rectangle([pad + 4, iy, width - pad - 4, iy + item_h - 2],
+                                fill=LIME_DEEP)
+                d.text((pad + 16, iy + 8), f.options[idx], font=f_dd, fill=TEXT)
+                self.hit.append(([pad + 4, iy, width - pad - 4, iy + item_h - 2],
+                                 "option", idx))
+
+        # footer
+        f_hint = font(FONT_MONO, max(8, height // 82))
+        if self.message:
+            d.text((pad, height - pad - f_hint.size * 2 - 8), self.message,
+                   font=f_hint, fill=RED)
+        hints = "Tab / arrows: move     Enter: open or continue     Esc: back"
+        d.text((pad, height - pad - f_hint.size), hints, font=f_hint, fill=DIM)
+        return img
+
+    def render_progress(self, width, height):
+        img = self.background(width, height)
+        d = ImageDraw.Draw(img)
+        pad = max(28, width // 40)
+        top = self.header(d, width, height, pad, "installing")
+
+        if not self.done:
+            title, colour = "Installing KubeOS", LIME
+        elif self.failed:
+            title, colour = "Install failed", RED
+        else:
+            title, colour = "Installation complete", LIME
+
+        # Half the old size (user, 2026-11-30: "reduce the size of 'Installing
+        # KubeOS' text to 50%"): 20 px at 800 -> 10 px.
+        f_title = font(FONT_BOLD, max(9, height // 80))
+        f_line = font(FONT_MONO, max(8, height // 80))
+        f_step = font(FONT_BOLD, max(11, height // 60))
+        d.text((pad, top), title, font=f_title, fill=colour)
+
+        # one bar across the page, but THIN: only the thickness was reduced
+        # (user, 2026-11-28: "reduce progress bar thickness size, not length").
+        # It used to be height//16 (50 px at 800), then height//26 (30 px); the user
+        # asked for thinner again on 2026-11-30 ("reduce the size ... only reduce
+        # height"), so it is height//40 (20 px at 800) and the LENGTH is untouched.
+        bar_h = max(12, height // 40)
+        bar_x0, bar_x1 = pad, width - pad
+        bar_w = bar_x1 - bar_x0
+        bar_y = (height - bar_h) // 2
+        # Same shape as the fields (radius 8), not a pill (user, 2026-11-29:
+        # "change installation progress bar shape should like fields shape").
+        bar_radius = min(8, bar_h // 2)
+        d.rounded_rectangle([bar_x0, bar_y, bar_x1, bar_y + bar_h],
+                            radius=bar_radius, fill=RAISED, outline=LINE, width=2)
+        frac = min(1.0, self.step_no / max(1, self.step_total))
+        if frac > 0:
+            end = bar_x0 + int(bar_w * frac)
+            # the site's --glow: 0 8px 28px rgba(163,240,0,.22), scaled to the bar.
+            # Paste it ONLY inside its own box. A full-canvas paste with a uniform
+            # alpha is a veil over the whole page: the three passes dimmed every
+            # pixel by ~42% (0.90 * 0.84 * 0.76), which is what made the wordmark
+            # and the text look muddy - "like someone painted it" (2026-11-28).
+            for spread, alpha in ((6, 26), (4, 40), (2, 60)):
+                margin = spread * 2 + 4
+                x0 = max(0, bar_x0 - margin)
+                y0 = max(0, bar_y - margin)
+                x1 = min(width, end + margin)
+                y1 = min(height, bar_y + bar_h + margin)
+                halo = Image.new("RGB", (x1 - x0, y1 - y0), BG)
+                hd = ImageDraw.Draw(halo)
+                hd.rounded_rectangle([bar_x0 - spread - x0, bar_y - spread - y0,
+                                      end + spread - x0, bar_y + bar_h + spread - y0],
+                                     radius=bar_radius + spread, fill=LIME)
+                halo = halo.filter(ImageFilter.GaussianBlur(spread))
+                img.paste(halo, (x0, y0), Image.new("L", halo.size, alpha))
+            fill_w = max(2, end - bar_x0)
+            grad, mask = gradient_bar(fill_w, bar_h, bar_radius,
+                                      LIME_SOFT, LIME_DEEP, LIME)
+            img.paste(grad, (bar_x0, bar_y), mask)
+            # a single bright line along the top edge is what makes it look raised
+            d.line([(bar_x0 + bar_radius, bar_y + 2), (end - bar_radius, bar_y + 2)],
+                   fill=LIME_SOFT, width=1)
+        # The step label IS shown under the bar: the user wants to see what is going
+        # on (2026-11-30: "below progress text.. fully nothing showing whats going on..
+        # tottally hideen"). What they objected to was the WORDING of one label
+        # ("Making the installed system a normal Debian system..."), not the line
+        # itself - that label is now "Cleaning up the live system..." in the engine.
+        d.text((bar_x0, bar_y + bar_h + 16), self.step_label, font=f_step, fill=BODY)
+        pct = "%d%%" % int(frac * 100)
+        d.text((bar_x1 - d.textlength(pct, font=f_step), bar_y + bar_h + 16),
+               pct, font=f_step, fill=LIME)
+        if self.failed and self.progress:
+            # the error is a log line, not a bar label: keep it on the page margin
+            # and cut it to what the page can actually show
+            room = int((width - 2 * pad) / max(1, d.textlength("M", font=f_line)))
+            d.text((pad, bar_y + bar_h + 16 + f_step.size + 8),
+                   self.progress[-1][:room], font=f_line, fill=RED)
+
+        f_hint = font(FONT_MONO, max(11, height // 64))
+        if self.done:
+            if self.failed:
+                hint = "the log is in /run/kubeos-installer/install.log"
+            elif self.reboot_at:
+                left = max(0, int(self.reboot_at - time.time()))
+                hint = "rebooting in %d s - Enter: reboot now" % left
+            elif self.progress and self.progress[-1].startswith("reboot failed"):
+                # Say WHY it did not reboot instead of silently showing the same hint
+                # again (user, 2026-11-29: pressing Enter looked like it did nothing).
+                hint = self.progress[-1][:150] + " - Enter: try again"
+            else:
+                hint = "Enter: reboot into the new system"
+            d.text((pad, height - pad - f_hint.size), hint, font=f_hint,
+                   fill=LIME_BRIGHT if not self.failed else MUTED)
+        return img
+
+    # -- the loop --------------------------------------------------------------
+    def handle_mouse(self, ev):
+        """Pointer movement, shared by the form pages and the progress page - the
+        progress page used to ignore it, so the cursor froze for the whole install
+        (user, 2026-11-28: "while installation mouse not moving and stucked")."""
+        if ev[0] == "move":
+            # Float accumulation: rounding every single event made a slow drag
+            # move in visible steps (user, 2026-11-29: "mouse movement very
+            # uncomfortable and not smooth").
+            speed = 3.4
+            self.mouse[0] = max(0.0, min(self.fb.width - 1.0,
+                                         self.mouse[0] + ev[1] * speed))
+            self.mouse[1] = max(0.0, min(self.fb.height - 1.0,
+                                         self.mouse[1] + ev[2] * speed))
+        elif ev[0] == "abs":
+            if ev[1] == ABS_X:
+                self.mouse[0] = ev[2] * (self.fb.width - 1)
+            else:
+                self.mouse[1] = ev[2] * (self.fb.height - 1)
+
+    def handle(self, ev):
+        kind = ev[0]
+        if kind in ("move", "abs"):
+            self.handle_mouse(ev)
+            return
+        if kind == "click":
+            self.click()
+            return
+        code = ev[1]
+        if self.dropdown:
+            if code == KEY_DOWN:
+                self.dropdown["index"] = min(len(self.screen().fields[self.dropdown["field"]].options) - 1,
+                                             self.dropdown["index"] + 1)
+            elif code == KEY_UP:
+                self.dropdown["index"] = max(0, self.dropdown["index"] - 1)
+            elif code == KEY_ENTER:
+                self.close_dropdown(pick=True)
+            elif code == KEY_ESC:
+                self.close_dropdown(pick=False)
+            return
+        if code == KEY_TAB:
+            self.move(1)
+        elif code == KEY_DOWN:
+            f = self.focused_field()
+            if f and f.kind == "select":
+                self.open_dropdown()
+            else:
+                self.move(1)
+        elif code == KEY_UP:
+            self.move(-1)
+        elif code in (KEY_LEFT, KEY_RIGHT):
+            f = self.focused_field()
+            if f and f.kind == "text":
+                f.left() if code == KEY_LEFT else f.right()
+            else:
+                self.change(-1 if code == KEY_LEFT else 1)
+        elif code == KEY_BACKSPACE:
+            f = self.focused_field()
+            if f:
+                f.backspace()
+        elif code == KEY_DELETE:
+            f = self.focused_field()
+            if f:
+                f.delete()
+        elif code == KEY_ENTER:
+            self.activate()
+        elif code == KEY_ESC:
+            self.prev_page()
+        else:
+            ch = self.input.char(code)
+            f = self.focused_field()
+            if ch and f:
+                f.type_char(ch)
+
+    def click(self):
+        x, y = self.mouse
+        for rect, kind, payload in reversed(self.hit):
+            if rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]:
+                if kind == "option":
+                    self.dropdown["index"] = payload
+                    self.close_dropdown(pick=True)
+                elif kind == "button":
+                    self.do(payload)
+                elif kind == "field":
+                    self.set_focus(payload)
+                    f = self.screen().fields[payload]
+                    if f.kind == "select":
+                        self.dropdown = {"field": payload, "index": f.index}
+                return
+
+    def reboot(self):
+        """Reboot the machine, and say so if it cannot.
+
+        `reboot` is systemd's and it can refuse (a unit that will not stop, a missing
+        binary); the kernel's immediate reboot is the fallback, so a finished install
+        can never leave the user pressing Enter on a prompt that does nothing (user,
+        2026-11-29: "after pressing enter it again it saying to press enter to reboot
+        with log messages and it won't automatically reboots")."""
+        for argv in (["/usr/bin/systemctl", "reboot"], ["/sbin/reboot"],
+                     ["/sbin/reboot", "-f"]):
+            try:
+                proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self.progress.append("reboot failed: %s: %s" % (argv[0], exc))
+                continue
+            if proc.returncode == 0:
+                return
+            self.progress.append("reboot failed: %s: %s"
+                                 % (" ".join(argv),
+                                    (proc.stderr or proc.stdout or "").strip()[:120]))
+
+    def present(self, page):
+        """Blit a rendered page with the pointer on top. The page is cached, so a
+        pointer move costs one copy and one blit instead of a full re-render -
+        re-rendering the whole page for every mouse event is what made the pointer
+        feel stuck and slow (user, 2026-11-29)."""
+        frame = page.copy()
+        self.draw_cursor(ImageDraw.Draw(frame))
+        self.fb.blit(frame)
+
+    def run(self):
+        last = 0.0
+        dirty = True
+        page = None
+        while True:
+            if self.installing:
+                # A successful install reboots by itself (user, 2026-11-28: "after
+                # installed no auto reboot"); Enter does it immediately.
+                if self.reboot_at and time.time() >= self.reboot_at:
+                    self.reboot_at = None
+                    self.reboot()
+                now = time.time()
+                # 10 fps is plenty for a progress page, and it leaves the CPU to
+                # the engine instead of re-rendering the glow on every event.
+                if now - last > 0.1 or page is None:
+                    page = self.render_progress(self.fb.width, self.fb.height)
+                    self.present(page)
+                    last = now
+                for ev in self.input.events():
+                    if ev[0] in ("move", "abs"):
+                        self.handle_mouse(ev)
+                        self.present(page)
+                    elif self.done and ev[0] == "key" and ev[1] == KEY_ENTER:
+                        self.reboot_at = None
+                        self.reboot()
+                continue
+            # Redraw only when something happened: a full render is a background
+            # copy plus every field, and doing it 20 times a second for an idle
+            # screen is what made the UI feel stuck (user, 2026-11-28). A pointer
+            # move is NOT a redraw: the cached page is re-presented with the
+            # pointer on top, which is what keeps the cursor smooth.
+            now = time.time()
+            if dirty or page is None or now - last > 0.5:
+                page = self.render(self.fb.width, self.fb.height)
+                dirty = False
+                last = now
+                self.present(page)
+            moved = False
+            for ev in self.input.events():
+                self.handle(ev)
+                if ev[0] in ("move", "abs"):
+                    moved = True
+                else:
+                    dirty = True
+            if moved and not dirty:
+                self.present(page)
+
+    # -- the install -----------------------------------------------------------
+    def start_install(self):
+        out = "/run/kubeos-installer"
+        os.makedirs(out, exist_ok=True)
+        answers_path = os.path.join(out, "answers.json")
+        with open(answers_path, "w") as fh:
+            json.dump(self.answers(), fh, indent=2)
+        disk = (self.answers().get("Disk") or "").split()
+        disk = disk[0] if disk else ""
+        self.installing = True
+        self.progress = ["installing onto %s" % disk]
+        threading.Thread(target=self.install_worker,
+                         args=(answers_path, disk), daemon=True).start()
+
+    def install_worker(self, answers_path, disk):
+        cmd = ["/usr/bin/kubeos-install-engine", "--answers", answers_path,
+               "--target", disk]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, bufsize=1)
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line.startswith("##PROGRESS "):
+                    try:
+                        _, no, total, label = line.split(" ", 3)
+                        self.step_no = int(no)
+                        self.step_total = max(1, int(total))
+                        self.step_label = label
+                    except ValueError:
+                        pass
+                    continue
+                self.progress.append(line)
+                if len(self.progress) > 400:
+                    del self.progress[:200]
+            self.failed = proc.wait() != 0
+        except Exception as exc:                      # noqa: BLE001
+            self.progress.append("could not start the engine: %s" % exc)
+            self.failed = True
+        # The engine's last marker is "Finishing...", which used to stay on screen
+        # for ever under an "Installation complete" title (user, 2026-11-28). The
+        # label now says what actually happened, and a good install reboots itself.
+        if self.failed:
+            self.step_label = "Install failed"
+        else:
+            self.step_no = self.step_total
+            self.step_label = "Installation complete"
+            self.reboot_at = time.time() + 10
+        self.done = True
+
+
+def main(argv):
+    if "--png" in argv:
+        out = argv[argv.index("--png") + 1]
+        if "--assets" in argv:
+            global ASSETS
+            ASSETS = argv[argv.index("--assets") + 1]
+        os.makedirs(out, exist_ok=True)
+        app = Installer(fb=None, demo=True)
+        for i in range(len(app.screens)):
+            app.page = i
+            app.set_focus(0)
+            app.render(1280, 800).save(os.path.join(out, "page-%d.png" % (i + 1)))
+        # a dropdown and the progress screen, so both can be reviewed
+        app.page = 1
+        app.set_focus(0)
+        app.render(1280, 800)          # first pass fills self.hit with the rects
+        app.open_dropdown()
+        app.render(1280, 800).save(os.path.join(out, "page-dropdown.png"))
+        app.dropdown = None
+        app.installing = True
+        app.progress = [
+            "kubeos-install: target /dev/nvme0n1, live root /run/live/medium/live/filesystem.squashfs",
+            "kubeos-install: partitioning /dev/nvme0n1 (GPT: bios_grub, EFI, LVM)",
+            "kubeos-install: LVM: /dev/nvme0n1p3 -> kubeos-vg, lv-swap 4G, lv-root 32G",
+            "kubeos-install: filesystems: ext4 on lv-root, swap on lv-swap, vfat on the EFI partition",
+            "kubeos-install: copying the live root onto the disk (this is the long step)",
+            "kubeos-install: writing hostname, hosts, fstab, network and account",
+            "kubeos-install: installing GRUB for BIOS and UEFI",
+            "kubeos-install: install finished",
+        ]
+        app.step_no, app.step_total = 5, 12
+        app.step_label = "Copying data to disk..."
+        app.done = False
+        app.render_progress(1280, 800).save(os.path.join(out, "page-progress.png"))
+        app.done = True
+        app.step_no = 8
+        app.step_label = "Installation complete"
+        app.reboot_at = time.time() + 10
+        app.render_progress(1280, 800).save(os.path.join(out, "page-done.png"))
+        print("rendered %d pages into %s" % (len(app.screens), out))
+        return 0
+
+    console = Console()
+    console.mode(True)
+    try:
+        fb = Framebuffer()
+        try:
+            os.makedirs("/run/kubeos-installer", exist_ok=True)
+            with open("/run/kubeos-installer/startup.log", "w") as fh:
+                fh.write("framebuffer %dx%d bpp=%d line_length=%d\n"
+                         % (fb.width, fb.height, fb.bpp, fb.line_length))
+                fh.write("input devices: %s\n" % " ".join(
+                    sorted(glob.glob("/dev/input/event*"))))
+        except OSError:
+            pass
+        app = Installer(fb=fb)
+        app.run()
+    except Exception:                             # noqa: BLE001 - show it, do not blank
+        # A crash used to leave the VT in graphics mode: the user saw a blank
+        # screen and nothing else (2026-11-28). Put the console back and print the
+        # traceback where it can be read, and keep a copy on disk.
+        console.mode(False)
+        traceback.print_exc()
+        try:
+            os.makedirs("/run/kubeos-installer", exist_ok=True)
+            with open("/run/kubeos-installer/crash.log", "w") as fh:
+                traceback.print_exc(file=fh)
+        except OSError:
+            pass
+        return 1
+    finally:
+        console.mode(False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,42 @@
+# KubeOS installer - starts our own installer instead of a login prompt.
+#
+# WHEN   Only when the kernel command line carries kubeos.install=1, which is what
+#        the "KubeOS Install" boot entry adds. Booting the same image normally
+#        (KubeOS Live) never starts it.
+# WHY    The installer is a framebuffer application that owns the display, so it
+#        must run on tty1 and getty must not draw over it. It runs on the live
+#        system - the same kernel and userspace that gets installed - so there is
+#        no driver or firmware mismatch between installer and target.
+# SAFE   ConditionKernelCommandLine keeps it out of every normal boot. Restart=no:
+#        if the installer exits, the machine stays where it is rather than looping.
+[Unit]
+Description=KubeOS installer
+ConditionKernelCommandLine=kubeos.install=1
+# NO Conflicts=getty@tty1.service. It was there to keep a getty from drawing over
+# the installer, but a conflict is BIDIRECTIONAL and systemd applies it when the
+# getty's job is queued - BEFORE the getty's own ConditionKernelCommandLine is
+# evaluated. So the getty's start job (pulled in by
+# multi-user.target.wants/getty@tty1.service) stopped the installer at ~3.8 s and
+# the screen stayed on the live boot log: the ISO "behaved like the live system"
+# (measured 2026-11-29, twice - once with the getty timer, once with
+# kubeos-getty.service). The getty is kept out of an install by its own condition
+# instead, and the installer owns tty1 through KD_GRAPHICS, so nothing can draw
+# over it.
+# plymouth-quit-wait: the splash owns the VT until the boot finishes. Starting
+# before it quits meant the installer drew its first frame and Plymouth then
+# switched the VT back to text mode and wiped it - a blank screen (2026-11-28).
+After=systemd-udev-settle.service plymouth-quit-wait.service
+Wants=systemd-udev-settle.service plymouth-quit-wait.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/kubeos-installer
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

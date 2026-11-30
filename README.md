@@ -30,9 +30,11 @@ unclear in this repository, is equally useful.
 
 ## Licence
 
-KubeOS is distributed under the Apache License 2.0 — see `LICENSE`. Third-party
+KubeOS is free software. The platform is distributed under the **GNU Affero General
+Public License, version 3** — see `LICENSE`. The dashboard is a separate work and stays
+**Apache-2.0**, because it is built on Headlamp and cannot be relicensed. Third-party
 components, their licences and where to obtain their source are listed in
-`docs/LICENSES.md`; notices shipped with the image are in `NOTICE`.
+`docs/LICENSES.md`; the notices shipped with the image are in `NOTICE`.
 
 KubeOS is not affiliated with, endorsed by or sponsored by the Kubernetes project, the
 Cloud Native Computing Foundation, the Debian project or the Headlamp maintainers.
