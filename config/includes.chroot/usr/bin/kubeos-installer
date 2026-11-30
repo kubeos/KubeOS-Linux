@@ -45,9 +45,203 @@ DIM = (110, 125, 100)
 LINE = (26, 40, 18)
 RED = (255, 120, 90)
 
-# Basic shape check for the optional administrator address: something@something.tld.
-# No verification mail is ever sent - the address is a local "send alerts to" setting.
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# The optional administrator address. Two checks, because a pattern alone cannot
+# tell a real address from a plausible typo: the SHAPE (local part, dotted domain,
+# no leading/trailing dots) and the EXTENSION (the last label must be a delegated
+# TLD - see tlds.txt). No verification mail is ever sent; this is a local
+# "send alerts to" setting, so it must be right the first time (user, 2026-11-30).
+EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+    r"(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
+    r"@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,63}$")
+
+# (path the list was read from, the set itself). Cached per path, not once for the
+# process, so --assets (and the tests) can point at a different tree.
+_TLDS = ("", frozenset())
+
+
+def known_tlds():
+    """The delegated top-level domains, read from the data file next to the UI.
+
+    An empty set means the file is missing, and the caller then falls back to the
+    shape check alone: an installer that rejected every address because one data
+    file did not make it into the image would be worse than a loose check.
+    """
+    global _TLDS
+    if _TLDS[0] != ASSETS:
+        found = set()
+        try:
+            with open(os.path.join(ASSETS, "tlds.txt")) as fh:
+                for line in fh:
+                    line = line.strip().lower()
+                    if line and not line.startswith("#"):
+                        found.add(line)
+        except OSError:
+            pass
+        _TLDS = (ASSETS, frozenset(found))
+    return _TLDS[1]
+
+
+def email_problem(address):
+    """None when the address is usable, else the reason to show the user."""
+    if not EMAIL_RE.match(address):
+        return "not a valid address - expected something like name@example.com"
+    tld = address.rsplit(".", 1)[-1].lower()
+    tlds = known_tlds()
+    if tlds and tld not in tlds:
+        return '".%s" is not a real domain extension' % tld
+    return None
+
+
+# --- IPv4 and hostname checks for the network page --------------------------
+# The page used to accept anything containing a "/", so "abc/24", a gateway
+# outside the subnet or a garbage DNS server installed happily and produced a
+# node with no network - discovered only after the reboot (2026-11-30 audit).
+# A hostname is a DNS subdomain name: dot-separated labels of letters, digits and
+# hyphens, no label starting or ending with a hyphen. Dots are allowed because
+# kubeadm accepts an FQDN as the node name (kubeos.local is a real choice), but a
+# trailing dot, a space or an underscore is not.
+HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+HOSTNAME_MAX = 253
+
+# --- timezones --------------------------------------------------------------
+# zone.tab is the system's own list: one line per zone with its country code and a
+# comment. The installer used to let the ENGINE take the FIRST zone of the country,
+# so a US user got America/New_York whatever state they were in (2026-11-30 audit).
+# The country now decides the LIST and the user picks from it.
+ZONE_TAB = "/usr/share/zoneinfo/zone.tab"
+ISO3166_TAB = "/usr/share/zoneinfo/iso3166.tab"
+
+# Kubernetes needs roughly this much RAM for the control plane alone. Below it the
+# install succeeds and the node never becomes Ready (2026-11-30 audit).
+RAM_MIN_GIB = 2
+
+
+def zone_table():
+    """[(country_code, zone, comment)] from zone.tab, in file order."""
+    rows = []
+    try:
+        with open(ZONE_TAB) as fh:
+            for line in fh:
+                if line.startswith("#") or "\t" not in line:
+                    continue
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) >= 3:
+                    rows.append((parts[0], parts[2],
+                                 parts[3] if len(parts) > 3 else ""))
+    except OSError:
+        pass
+    return rows
+
+
+def norm_country(name):
+    """zone.tab and the installer's country list spell some countries differently
+    ("Antigua & Barbuda" vs "Antigua and Barbuda"), so both sides are normalised."""
+    name = name.lower().split(",")[0]
+    name = name.replace("&", " and ")
+    name = re.sub(r"\b(republic|rep\.?|the|of|and)\b", " ", name)
+    name = re.sub(r"[^a-z ]", " ", name)
+    return " ".join(name.split())
+
+
+def country_code(country):
+    """The ISO 3166 code for a country name, or "" when it is not in iso3166.tab."""
+    want = norm_country(country)
+    try:
+        with open(ISO3166_TAB) as fh:
+            for line in fh:
+                if line.startswith("#") or "\t" not in line:
+                    continue
+                code, name = line.rstrip("\n").split("\t", 1)
+                if norm_country(name) == want:
+                    return code
+    except OSError:
+        pass
+    return ""
+
+
+def zones_for_country(country):
+    """The zone names that belong to <country>, in zone.tab order.
+
+    Falls back to every zone when the country cannot be matched, so the field is
+    never empty and a wrong country is still recoverable.
+    """
+    code = country_code(country)
+    rows = zone_table()
+    if code:
+        zones = [zone for c, zone, _ in rows if c == code]
+        if zones:
+            return zones
+    return [zone for _, zone, _ in rows] or ["UTC"]
+
+
+def machine_ram_gib():
+    """Total RAM in GiB, or 0.0 when /proc/meminfo cannot be read."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / (1024.0 * 1024.0)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+# The licence summary shown on the first screen. Kept short on purpose: the full
+# AGPL-3.0 text ships on the ISO at /usr/share/kubeos/licences/AGPL-3.0.txt.
+LICENCE_NOTE = """KubeOS is free software.
+
+  Platform (build, first-boot, CLI)   AGPL-3.0
+  Dashboard (Headlamp-based)          Apache-2.0
+  Debian packages                     their own licences
+
+Full texts: /usr/share/kubeos/licences/AGPL-3.0.txt
+            /usr/share/common-licenses/  (Apache-2.0, GPL, ...)
+Source:     https://github.com/kubeos/KubeOS-Linux
+
+"KubeOS" and the KubeOS logo identify this distribution only.
+No warranty, to the extent permitted by law."""
+
+# The smallest root that holds the OS plus its own updates. The container images
+# and pod data live on the separate data pool, so this is not the cluster's size.
+ROOT_MIN_GIB = 8
+
+
+def ipv4_to_int(text):
+    """The address as an integer, or None when it is not a dotted quad."""
+    parts = text.split(".")
+    if len(parts) != 4:
+        return None
+    value = 0
+    for part in parts:
+        if not part.isdigit() or len(part) > 3:
+            return None
+        if len(part) > 1 and part[0] == "0":
+            return None          # "010" is octal to some tools; treat it as a typo
+        number = int(part)
+        if number > 255:
+            return None
+        value = (value << 8) | number
+    return value
+
+
+def parse_cidr(text):
+    """(address, prefix) as integers, or None when the CIDR is not usable."""
+    if "/" not in text:
+        return None
+    addr, _, prefix = text.partition("/")
+    if not prefix.isdigit() or len(prefix) > 2:
+        return None
+    address = ipv4_to_int(addr)
+    if address is None:
+        return None
+    bits = int(prefix)
+    if bits > 32:
+        return None
+    return address, bits
 
 ASSETS = os.environ.get("KUBEOS_INSTALLER_ASSETS", "/usr/share/kubeos/installer")
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
@@ -238,10 +432,11 @@ class Input:
 # ---------------------------------------------------------------- widgets ----
 class Field:
     def __init__(self, label, kind="text", value="", options=None, masked=False,
-                 hint="", values=None, readonly=False):
+                 hint="", values=None, readonly=False, filterable=False,
+                 secret=False):
         self.label = label
         self.readonly = readonly    # computed by the page, never typed into
-        self.kind = kind            # "text" | "select"
+        self.kind = kind            # "text" | "select" | "check"
         self.value = value
         self.options = options or []
         self.values = values or []  # what a select stores (defaults to the label)
@@ -249,9 +444,22 @@ class Field:
         self.masked = masked
         self.hint = hint
         self.sel_all = False        # text: the whole value is selected
-        self.caret = len(value)     # text: where the next character goes
+        # A checkbox carries a bool, so len() would raise; only text has a caret.
+        self.caret = len(value) if isinstance(value, str) else 0
+        # select only: type-to-filter. OFF by default on purpose - a three-item
+        # list (network adapter, disk) is quicker with the arrows than with a
+        # filter box, and the user asked for this on the language/keyboard page
+        # only (2026-11-30). The lists that need it are 100-250 entries long.
+        self.filterable = filterable
+        self.query = ""             # what the user has typed into the filter
+        self.matches = []           # raw option indices matching query, best first
+        # A password: the page's "Show password" tick box unmasks every secret
+        # field on it, so a typo is visible before the install, not after.
+        self.secret = secret
 
     def shown(self):
+        if self.kind == "check":
+            return "yes" if self.value else "no"
         if self.kind == "select":
             return self.options[self.index] if self.options else ""
         if self.masked:
@@ -263,9 +471,18 @@ class Field:
         never the asterisks drawn on screen: the engine used to receive "******" as
         the root password, so no install ever had a working console login (user,
         2026-11-29: "fk it not taking root password")."""
+        if self.kind == "check":
+            return "yes" if self.value else "no"
         if self.kind == "select":
             return self.values[self.index] if self.values else self.shown()
         return self.value
+
+    def toggle(self):
+        """Tick/untick a checkbox. Returns True when the field is a checkbox."""
+        if self.kind != "check":
+            return False
+        self.value = not self.value
+        return True
 
     def focus(self):
         """A text field starts fully selected, so typing replaces the default; the
@@ -330,6 +547,67 @@ class Field:
             self.value = ""
             self.caret = 0
             self.sel_all = False
+
+    # -- type-to-filter (select fields only) -----------------------------------
+    def filter_options(self):
+        """Raw option indices matching self.query, in list order.
+
+        PREFIX matching, the way the Proxmox installer does it: typing "s" lists
+        only the entries that START with s, so the list stays short and predictable
+        (user, 2026-11-30: "just check country field. how country field is very
+        clean. it is proxmox installer - i want same like this behaviour").
+
+        Two exceptions, both needed by the keyboard-layout list:
+          * an exact match on the stored value comes first, because typing "us"
+            must find "English (US)" - the layout's NAME does not start with "us";
+          * if nothing starts with the query, a substring match is used instead,
+            so "kingdom" still finds "United Kingdom" rather than showing nothing.
+        """
+        query = self.query.strip().lower()
+        if not query:
+            return list(range(len(self.options)))
+        exact, prefix, in_value = [], [], []
+        for i, name in enumerate(self.options):
+            low = name.lower()
+            value = self.values[i].lower() if i < len(self.values) else ""
+            if value and value == query:
+                exact.append(i)
+            elif low.startswith(query):
+                prefix.append(i)
+            elif value and value.startswith(query):
+                in_value.append(i)
+        if exact or prefix or in_value:
+            return exact + prefix + in_value
+        # nothing starts with it - fall back to "contains", so a mid-word search
+        # still works instead of leaving the user with an empty list
+        return [i for i, name in enumerate(self.options) if query in name.lower()]
+
+    def type_filter(self, ch):
+        """Add one character to the filter.
+
+        It deliberately does NOT touch self.index: the field's value changes only
+        when the user presses Enter, exactly like the arrow keys always worked.
+        Mutating it here meant typing "z" moved the answer to Zambia and a typo
+        ("zzz", no match) left it there - measured 2026-11-30.
+        """
+        if self.kind != "select" or not self.filterable:
+            return False
+        self.query += ch
+        self.matches = self.filter_options()
+        return True
+
+    def filter_backspace(self):
+        """Remove the last filter character; an empty filter shows every option."""
+        if self.kind != "select" or not self.filterable or not self.query:
+            return False
+        self.query = self.query[:-1]
+        self.matches = self.filter_options()
+        return True
+
+    def reset_filter(self):
+        """The filter belongs to one visit to the dropdown, not to the field."""
+        self.query = ""
+        self.matches = []
 
 
 class Button:
@@ -419,6 +697,7 @@ class Installer:
         self.done = False
         self.failed = False
         self.reboot_at = None       # when a successful install reboots by itself
+        self.confirm_erase = False  # Install is a two-step button (see request_install)
         self.step_no = 0
         self.step_total = 8
         self.step_label = "Starting"
@@ -540,21 +819,45 @@ class Installer:
         layout_names = data.get("layout_names") or layouts
         net_cidr, net_gw, net_dns = self.current_network()
 
-        lang_field = Field("Language", "select", options=langs, values=lang_values)
+        # These three are the only filterable fields in the installer: 138
+        # languages, 248 countries and 100 layouts are lists you cannot walk with
+        # the arrow keys, so typing the first letters jumps straight to the entry
+        # (user, 2026-11-30: "when user select the field and enter his country name
+        # of first 2 or 3 letters then it should show his country").
+        lang_field = Field("Language", "select", options=langs,
+                           values=lang_values, filterable=True)
         if "English" in langs:
             lang_field.index = langs.index("English")
-        country_field = Field("Country", "select", options=countries)
+        country_field = Field("Country", "select", options=countries,
+                              filterable=True)
         if "India" in countries:
             country_field.index = countries.index("India")
         layout_field = Field("Keyboard layout", "select", options=layout_names,
-                             values=layouts)
+                             values=layouts, filterable=True)
         if "us" in layouts:
             layout_field.index = layouts.index("us")
 
+        # The timezone list follows the country, and it is filterable like the
+        # other long lists: a US user gets the 7 US zones instead of being handed
+        # America/New_York silently (2026-11-30 audit).
+        tz_field = Field("Timezone", "select",
+                         options=zones_for_country(country_field.shown()),
+                         filterable=True)
+
         return [
-            Screen("Language and keyboard",
+            # First screen, before anything is collected: the user should know what
+            # they are installing and under which terms before they spend time on
+            # the forms (user, 2026-11-30). The text is a SUMMARY - the full AGPL
+            # text is on the ISO and on the website, because 34 KB of licence is
+            # unusable on a framebuffer with no scroll wheel.
+            Screen("Licence agreement",
+                   "KubeOS is free software. Read the terms, then accept them to continue.",
+                   [Field("I have read and accept these terms", "check", False)],
+                   [Button("Continue", "next", primary=True)],
+                   note=LICENCE_NOTE),
+            Screen("Language, keyboard and time",
                    "Everything on this page is what the installed system will use.",
-                   [lang_field, country_field, layout_field],
+                   [lang_field, country_field, tz_field, layout_field],
                    [Button("Back", "back"), Button("Next", "next", primary=True)]),
             Screen("Network",
                    "Pick the adapter that carries the node address, then fill in the address.",
@@ -568,15 +871,25 @@ class Installer:
                    [Button("Back", "back"), Button("Next", "next", primary=True)]),
             Screen("Account",
                    "KubeOS is a root-only appliance: one password, and an address for alerts.",
-                   [Field("Root password", "text", masked=True),
-                    Field("Repeat password", "text", masked=True),
+                   [Field("Root password", "text", masked=True, secret=True),
+                    Field("Repeat password", "text", masked=True, secret=True),
                     Field("Email address", "text", "",
-                          hint="optional: where this node sends its own alerts")],
+                          hint="optional: where this node sends its own alerts"),
+                    # Below the email field, as asked (user, 2026-11-30). Ticking it
+                    # unmasks BOTH password fields, so a typo is caught here instead
+                    # of at the login prompt after the install. No hint text: the
+                    # label says it, and the extra sentence was removed on request
+                    # (user, 2026-11-30: "remove that text from there").
+                    Field("Show password", "check", False)],
                    [Button("Back", "back"), Button("Next", "next", primary=True)]),
             Screen("Disk layout",
                    "Pick the disk, then the sizes. Sizes are in GiB.",
                    [Field("Disk", "select", options=self.disks(self.demo)),
-                    Field("Swap", "text", "4"),
+                    # No Swap field: Kubernetes requires swap OFF, and node-setup
+                    # disables any swap entry it finds in fstab - so the old
+                    # "Swap: 4" question created an LV that was dead weight from
+                    # the first boot (user, 2026-11-30: "kubernetes wants to
+                    # disable swap.. and we are asking useless swap size lol").
                     Field("Root", "text", "32"),
                     Field("Minfree", "text", "8", hint="space kept unused on the disk"),
                     Field("Data", "text", "", readonly=True,
@@ -621,6 +934,35 @@ class Installer:
         f = self.focused_field()
         if f and f.kind == "select" and f.options:
             f.index = (f.index + delta) % len(f.options)
+            self.refresh_timezone()
+
+    def refresh_timezone(self):
+        """Rebuild the timezone list from the selected country.
+
+        Called whenever a select changes: it is idempotent, because the same
+        country produces the same list and the current zone is kept when it is
+        still in it. Without this the field would keep the zones of the country
+        that happened to be selected when the page was built.
+        """
+        country = tz = None
+        lang = next((sc for sc in self.screens
+                     if any(f.label == "Country" for f in sc.fields)), None)
+        if lang is None:
+            return
+        for f in lang.fields:
+            if f.label == "Country":
+                country = f
+            elif f.label == "Timezone":
+                tz = f
+        if country is None or tz is None:
+            return
+        zones = zones_for_country(country.shown())
+        if not zones or zones == tz.options:
+            return
+        keep = tz.shown()
+        tz.options = zones
+        tz.values = []
+        tz.index = zones.index(keep) if keep in zones else 0
 
     def open_dropdown(self):
         f = self.focused_field()
@@ -629,16 +971,41 @@ class Installer:
             for r, kind, payload in self.hit:
                 if kind == "field" and payload == self.focus:
                     rect = r
+            # A fresh open always starts from the full list.
+            f.reset_filter()
+            f.matches = f.filter_options()
             self.dropdown = {"field": self.focus, "index": f.index, "rect": rect}
 
     def close_dropdown(self, pick=False):
         if not self.dropdown:
             return
+        f = self.items()[self.dropdown["field"]]
         if pick:
-            items = self.items()
-            f = items[self.dropdown["field"]]
             f.index = self.dropdown["index"]
+            self.refresh_timezone()
+        f.reset_filter()
         self.dropdown = None
+
+    def move_match(self, delta):
+        """Up/Down inside the filtered list, wrapping at both ends."""
+        f = self.screen().fields[self.dropdown["field"]]
+        matches = f.matches if f.filterable else list(range(len(f.options)))
+        if not matches:
+            return
+        try:
+            pos = matches.index(self.dropdown["index"])
+        except ValueError:
+            pos = 0
+        self.dropdown["index"] = matches[(pos + delta) % len(matches)]
+
+    def refilter(self, f):
+        """After the filter changed, put the highlight on the first surviving row.
+
+        The highlight lives in self.dropdown, never in the field: the field's value
+        is committed by Enter alone (see Field.type_filter).
+        """
+        if f.matches:
+            self.dropdown["index"] = f.matches[0]
 
     def next_page(self):
         err = self.validate()
@@ -649,16 +1016,18 @@ class Installer:
             self.page += 1
             self.set_focus(0)
             self.message = ""
+            self.confirm_erase = False
 
     def prev_page(self):
         if self.page > 0:
             self.page -= 1
             self.set_focus(0)
             self.message = ""
+            self.confirm_erase = False
 
     def refresh_disk_data(self):
         """The Data field is computed, never typed: it is what is left of the disk
-        after swap, root and the space kept free. It used to show the literal word
+        after root and the space kept free. It used to show the literal word
         "rest" (user, 2026-11-28: "it shows hardcoded rest, instead of showing
         remaining space of vg in the field")."""
         # Find the disk page by title, not by the current page: answers() must be
@@ -673,23 +1042,66 @@ class Installer:
         try:
             parts = s.fields[0].shown().split()
             gib = float(parts[1])
-            swap = int(s.fields[1].value or 0)
-            root = int(s.fields[2].value or 0)
-            minfree = int(s.fields[3].value or 0)
+            root = int(s.fields[1].value or 0)
+            minfree = int(s.fields[2].value or 0)
         except (ValueError, IndexError):
             return
         # the bios_grub and EFI partitions sit outside the VG
-        left = gib - swap - root - minfree - 0.5
-        s.fields[4].value = "%d" % max(0, int(left))
+        left = gib - root - minfree - 0.5
+        s.fields[3].value = "%d" % max(0, int(left))
 
     def validate(self):
         s = self.screen()
+        if s.title.startswith("Licence"):
+            if not s.fields[0].value:
+                return "Tick the box to accept the licence terms"
         if s.title.startswith("Network"):
-            ip = s.fields[1].value
-            if "/" not in ip:
-                return "Address must include the prefix, for example 192.168.1.50/24"
-            if not s.fields[4].value.strip():
+            cidr = s.fields[1].value.strip()
+            parsed = parse_cidr(cidr)
+            if parsed is None:
+                return ("Address must be an IPv4 address with a prefix, "
+                        "for example 192.168.1.50/24")
+            address, bits = parsed
+            # /31 and /32 have no network or broadcast address to avoid.
+            if bits < 31:
+                mask = (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF
+                network = address & mask
+                broadcast = network | (~mask & 0xFFFFFFFF)
+                if address == network:
+                    return ("Address %s is the network address of %s - use a host "
+                            "address" % (cidr.split("/")[0], cidr))
+                if address == broadcast:
+                    return ("Address %s is the broadcast address of %s - use a host "
+                            "address" % (cidr.split("/")[0], cidr))
+            gateway = s.fields[2].value.strip()
+            gw = ipv4_to_int(gateway)
+            if gw is None:
+                return "Gateway must be an IPv4 address, for example 192.168.1.1"
+            if gw == address:
+                return "Gateway must not be the node's own address"
+            if bits < 31 and (gw & mask) != network:
+                return "Gateway %s is not inside %s" % (gateway, cidr)
+            if ipv4_to_int(s.fields[3].value.strip()) is None:
+                return "DNS server must be an IPv4 address, for example 1.1.1.1"
+            host = s.fields[4].value.strip()
+            if not host:
                 return "Hostname cannot be empty"
+            # "kubeos" is the field's DEFAULT, so leaving it untouched means the
+            # user never chose a name - and every machine installed that way would
+            # be called "kubeos", which is the node identity kubeadm derives every
+            # certificate SAN from. Case and surrounding spaces do not make it a
+            # different name (user, 2026-11-30: "Rule: kubeos should not be
+            # accepted in the installer").
+            if host.lower() == "kubeos":
+                return 'Please enter a new host name - "kubeos" is not allowed'
+            # A hostname becomes the node name, the /etc/hosts entry and part of
+            # every certificate SAN, so a space or an underscore is not a cosmetic
+            # problem (2026-11-30 audit).
+            if len(host) > HOSTNAME_MAX or not HOSTNAME_RE.match(host):
+                return ("Hostname may only use letters, digits, hyphens and dots "
+                        "(no spaces, no leading or trailing hyphen)")
+            if host.isdigit():
+                return "Hostname cannot be only digits"
         if s.title.startswith("Account"):
             pw, again = s.fields[0].value, s.fields[1].value
             if len(pw) < 6:
@@ -697,15 +1109,35 @@ class Installer:
             if pw != again:
                 return "The two passwords do not match"
             # The administrator address is OPTIONAL: it is only where this node
-            # sends its own alerts, not an account. Basic format check only, no
-            # verification mail (user, 2026-11-29).
+            # sends its own alerts, not an account. It is checked for shape AND for
+            # a real domain extension, because a typo here means the node's alerts
+            # go nowhere and nobody finds out until the node is in trouble
+            # (user, 2026-11-30: "should only accept real email extensions").
             email = s.fields[2].value.strip()
-            if email and not EMAIL_RE.match(email):
-                return "The email address does not look right (or leave it empty)"
+            if email:
+                problem = email_problem(email)
+                if problem:
+                    return "Email address: " + problem
         if s.title.startswith("Disk"):
             for f in s.fields[1:]:
                 if not f.readonly and not f.value.isdigit():
                     return "%s must be a whole number of GiB" % f.label
+            # The sizes have to FIT the chosen disk. Without this the install
+            # partitioned the disk and then failed at lvcreate, leaving a machine
+            # with no system on it (2026-11-30 audit).
+            root = int(s.fields[1].value or 0)
+            minfree = int(s.fields[2].value or 0)
+            try:
+                chosen = s.fields[0].shown().split()
+                device, gib = chosen[0], float(chosen[1])
+            except (ValueError, IndexError):
+                device, gib = "", 0.0
+            if root < ROOT_MIN_GIB:
+                return "Root must be at least %d GiB" % ROOT_MIN_GIB
+            # the bios_grub and EFI partitions live outside the VG
+            if gib and root + minfree + 0.5 > gib:
+                return ("Root %d + Minfree %d GiB do not fit on %s (%.1f GiB)"
+                        % (root, minfree, device, gib))
         return ""
 
     def answers(self):
@@ -726,8 +1158,23 @@ class Installer:
         item = items[self.focus]
         if isinstance(item, Button):
             self.do(item.action)
+        elif item.kind == "check":
+            self.toggle_check(item)
         elif item.kind == "select":
             self.open_dropdown()
+
+    def toggle_check(self, f):
+        """Tick/untick a checkbox and apply what it controls.
+
+        The only checkbox is "Show password", and it unmasks every secret field on
+        the same page: a typo in a masked field is otherwise invisible until the
+        login prompt after the install (user, 2026-11-30).
+        """
+        if not f.toggle():
+            return
+        for other in self.screen().fields:
+            if other.secret:
+                other.masked = not f.value
 
     def do(self, action):
         if action == "back":
@@ -735,7 +1182,7 @@ class Installer:
         elif action == "next":
             self.next_page()
         elif action == "install":
-            self.start_install()
+            self.request_install()
 
     # -- drawing ---------------------------------------------------------------
     def header(self, d, width, height, pad, counter=""):
@@ -807,10 +1254,58 @@ class Installer:
         d.text((pad, top + f_title.size + 8), s.subtitle, font=f_body, fill=MUTED)
         y = top + f_title.size + f_body.size + 30
 
+        # A screen may carry a block of text above its fields (the licence summary).
+        # Screen.note existed since the first version but was never drawn.
+        if s.note:
+            # In a box, like the fields: loose text on the background reads as a
+            # stray paragraph, and the licence summary is the one thing on this
+            # page that must look deliberate (user, 2026-11-30: "keep that text
+            # should be in box so it will appear good").
+            f_note = font(FONT_MONO, max(9, height // 72))
+            lines = s.note.split("\n")
+            line_h = f_note.size + 5
+            inset = 16
+            box = [pad, y, width - pad,
+                   y + len(lines) * line_h + inset * 2 - 5]
+            d.rounded_rectangle(box, radius=10, fill=RAISED, outline=LINE, width=1)
+            ty = y + inset
+            for line in lines:
+                d.text((pad + inset, ty), line, font=f_note, fill=BODY)
+                ty += line_h
+            y = box[3] + 18
+
         if s.fields:
             row_h = max(46, height // 16)
             for i, f in enumerate(s.fields):
                 focused = i == self.focus
+                if f.kind == "check":
+                    # A tick box with its label beside it, and no caption above:
+                    # the label IS the sentence ("Show password"). The whole row is
+                    # clickable, not just the 22 px square.
+                    side = max(20, height // 34)
+                    box_y = y + 6
+                    box = [pad, box_y, pad + side, box_y + side]
+                    d.rounded_rectangle(box, radius=4, fill=RAISED,
+                                        outline=LIME if focused else LINE,
+                                        width=2 if focused else 1)
+                    if f.value:
+                        # a tick, drawn as a polyline so it scales with the box
+                        d.line([(box[0] + side * 0.24, box[1] + side * 0.52),
+                                (box[0] + side * 0.43, box[1] + side * 0.74),
+                                (box[0] + side * 0.78, box[1] + side * 0.26)],
+                               fill=LIME_BRIGHT, width=max(2, side // 8),
+                               joint="curve")
+                    label_x = box[2] + 12
+                    d.text((label_x, box_y + (side - f_value.size) // 2),
+                           f.label, font=f_value, fill=TEXT)
+                    if f.hint:
+                        hx = label_x + d.textlength(f.label, font=f_value) + 18
+                        d.text((hx, box_y + (side - f_label.size) // 2),
+                               f.hint, font=f_label, fill=DIM)
+                    self.hit.append(([pad, box_y, width - pad, box_y + side],
+                                     "field", i))
+                    y += row_h
+                    continue
                 d.text((pad, y), f.label.upper(), font=f_label,
                        fill=LIME if focused else DIM)
                 box_y = y + f_label.size + 5
@@ -821,6 +1316,14 @@ class Installer:
                                     width=2 if focused else 1)
                 self.hit.append((rect, "field", i))
                 text = f.shown()
+                # While filtering, the box shows what has been TYPED, the way the
+                # Proxmox installer does it - the query belongs in the field, not
+                # in a caption above the list (user, 2026-11-30).
+                typing = (self.dropdown is not None
+                          and self.dropdown["field"] == i
+                          and f.filterable and bool(f.query))
+                if typing:
+                    text = f.query
                 if f.kind == "text" and f.sel_all and focused:
                     # show the selection, so it is obvious typing replaces it
                     tw = d.textlength(text, font=f_value)
@@ -828,7 +1331,12 @@ class Installer:
                                 fill=LIME_DEEP)
                 d.text((pad + 14, box_y + (box_h - f_value.size) // 2), text,
                        font=f_value, fill=TEXT if text else DIM)
-                if f.kind == "text" and focused and not f.sel_all:
+                if typing and int(time.time() * 2) % 2 == 0:
+                    # a caret after the typed text, so it reads as an input box
+                    cx = pad + 14 + d.textlength(text, font=f_value)
+                    d.rectangle([cx, box_y + 7, cx + 2, box_y + box_h - 7],
+                                fill=LIME_BRIGHT)
+                elif f.kind == "text" and focused and not f.sel_all:
                     # a blinking caret where the next character will land
                     if int(time.time() * 2) % 2 == 0:
                         shown = f.shown()
@@ -846,9 +1354,17 @@ class Installer:
         else:
             f_mono = font(FONT_MONO, max(9, height // 72))
             for s2 in self.screens[:-1]:
+                # A screen with nothing but checkboxes (the licence page) has no
+                # answers to review, so it would only add an empty heading.
+                if not any(f.kind != "check" for f in s2.fields):
+                    continue
                 d.text((pad, y), s2.title.upper(), font=f_label, fill=LIME)
                 y += f_label.size + 6
                 for f in s2.fields:
+                    if f.kind == "check":
+                        # "Show password: yes" is a screen aid, not an answer; it
+                        # would only add noise to the review page.
+                        continue
                     d.text((pad + 8, y), f.label, font=f_mono, fill=MUTED)
                     if f.masked:
                         val = "(set)" if f.value else "(not set)"
@@ -858,6 +1374,27 @@ class Installer:
                         val = f.shown() if f.kind == "select" else f.answer()
                     d.text((pad + max(220, width // 3), y), val, font=f_mono, fill=BODY)
                     y += f_mono.size + 6
+            # The machine itself, so a box that cannot run the cluster is obvious
+            # before the install rather than after the reboot.
+            ram = machine_ram_gib()
+            cpus = os.cpu_count() or 1
+            note = "This machine: %.1f GiB RAM, %d CPU core%s" % (
+                ram, cpus, "" if cpus == 1 else "s")
+            if ram and ram < RAM_MIN_GIB:
+                note += "  -  KubeOS needs at least %d GiB" % RAM_MIN_GIB
+            elif cpus < 2:
+                note += "  -  the cluster will be slow on one core"
+            d.text((pad, y + 10), note, font=f_mono,
+                   fill=RED if (ram and ram < RAM_MIN_GIB) else MUTED)
+            # Say what the button is about to do BEFORE it is pressed: the review
+            # page used to promise "nothing has been written to disk yet" and never
+            # mentioned that the chosen disk gets erased (2026-11-30 audit).
+            disk = (self.answers().get("Disk") or "").split()
+            if disk:
+                f_warn = font(FONT_MONO, max(8, height // 82))
+                d.text((pad, height - pad - f_warn.size * 3 - 20),
+                       "This will ERASE %s and everything on it." % disk[0],
+                       font=f_warn, fill=RED)
                 y += 8
 
         # buttons, bottom right
@@ -867,7 +1404,12 @@ class Installer:
         bh = max(34, height // 22)
         for i in range(len(s.buttons) - 1, -1, -1):
             b = s.buttons[i]
-            bw = max(110, int(d.textlength(b.label, font=f_btn)) + 44)
+            # The install button says what the SECOND press will do, so the
+            # confirmation is visible on the button itself.
+            label = b.label
+            if b.action == "install" and self.confirm_erase:
+                label = "Erase and install"
+            bw = max(110, int(d.textlength(label, font=f_btn)) + 44)
             rect = [bx - bw, by, bx, by + bh]
             focused = (len(s.fields) + i) == self.focus
             if b.primary:
@@ -883,45 +1425,92 @@ class Installer:
                                     outline=LIME_BRIGHT if focused else LINE,
                                     width=2 if focused else 1)
                 fg = TEXT
-            d.text((rect[0] + (bw - d.textlength(b.label, font=f_btn)) / 2,
-                    by + (bh - f_btn.size) // 2), b.label, font=f_btn, fill=fg)
+            d.text((rect[0] + (bw - d.textlength(label, font=f_btn)) / 2,
+                    by + (bh - f_btn.size) // 2), label, font=f_btn, fill=fg)
             self.hit.append((rect, "button", b.action))
             bx -= bw + 12
 
         # dropdown overlay, drawn last so it covers the fields
+        f_hint = font(FONT_MONO, max(8, height // 82))
         if self.dropdown:
             f = s.fields[self.dropdown["field"]]
             f_dd = font(FONT_SANS, max(11, height // 56))
+            f_cap = font(FONT_MONO, max(8, height // 80))
             item_h = f_dd.size + 16
-            visible = min(len(f.options), max(4, (height - 3 * pad) // item_h))
-            start = max(0, min(self.dropdown["index"] - visible // 2,
-                               len(f.options) - visible))
-            dh = visible * item_h + 8
+            # Only the matching rows are drawn for a filterable field; every other
+            # select keeps the plain full list it has always had.
+            # Safety net: an EMPTY query always means "show everything", even if
+            # `matches` was never filled in. Without this, any code path that opens
+            # a dropdown without going through open_dropdown() renders the panel as
+            # "no match for \"\"" - which is exactly what a mouse click did on the
+            # first ISO with type-to-filter (2026-11-30).
+            if f.filterable:
+                matches = f.matches or (list(range(len(f.options)))
+                                        if not f.query else [])
+            else:
+                matches = list(range(len(f.options)))
+            # No header band at all: the typed text is shown in the FIELD BOX, so
+            # the list is just the list - exactly the Proxmox installer's country
+            # field (user, 2026-11-30).
+            head_h = 0
+            # The panel must FIT ON SCREEN. It used to be sized from the window
+            # height alone, so a long list (248 countries, or 212 matches for "a")
+            # grew past the bottom edge and, once flipped above the field, over the
+            # page title and the footer hints - measured 2026-11-30. Cap it to the
+            # space actually available on the better side of the field.
+            footer_top = height - pad - f_hint.size - 14
             anchor = self.dropdown.get("rect")
             if anchor:
+                below = footer_top - (anchor[3] + 4)
+                above = anchor[1] - 4 - (pad + 40)
+            else:
+                below, above = footer_top - (top + 90), 0
+            room = max(3, (max(below, above) - head_h - 8) // item_h)
+            visible = min(len(matches) or 1, room)
+            try:
+                cur = matches.index(self.dropdown["index"])
+            except ValueError:
+                cur = 0
+            start = max(0, min(cur - visible // 2, len(matches) - visible))
+            dh = head_h + visible * item_h + 8
+            if anchor:
                 dy = anchor[3] + 4
-                if dy + dh > height - pad - 40:
+                if dy + dh > footer_top:
                     dy = max(pad + 40, anchor[1] - dh - 4)
             else:
                 dy = top + 90
             rect = [pad, dy, width - pad, dy + dh]
             d.rounded_rectangle(rect, radius=10, fill=PANEL, outline=LIME, width=2)
-            for n in range(visible):
-                idx = start + n
-                iy = dy + 4 + n * item_h
+            for n in range(visible if matches else 0):
+                idx = matches[start + n]
+                iy = dy + head_h + 4 + n * item_h
                 if idx == self.dropdown["index"]:
+                    # The brand lime with dark text, exactly like the primary
+                    # button - the old LIME_DEEP bar carried light text and read as
+                    # a different, washed-out colour (user, 2026-11-30: "not
+                    # matching to kubeos").
                     d.rectangle([pad + 4, iy, width - pad - 4, iy + item_h - 2],
-                                fill=LIME_DEEP)
-                d.text((pad + 16, iy + 8), f.options[idx], font=f_dd, fill=TEXT)
+                                fill=LIME)
+                    fg = BG
+                else:
+                    fg = TEXT
+                d.text((pad + 16, iy + 8), f.options[idx], font=f_dd, fill=fg)
                 self.hit.append(([pad + 4, iy, width - pad - 4, iy + item_h - 2],
                                  "option", idx))
 
         # footer
-        f_hint = font(FONT_MONO, max(8, height // 82))
         if self.message:
             d.text((pad, height - pad - f_hint.size * 2 - 8), self.message,
                    font=f_hint, fill=RED)
-        hints = "Tab / arrows: move     Enter: open or continue     Esc: back"
+        if self.dropdown and s.fields[self.dropdown["field"]].filterable:
+            hints = "Type: filter     Up/Down: move     Enter: select     Esc: clear"
+        elif any(getattr(x, "filterable", False) for x in s.fields):
+            hints = "Type: filter     Tab / arrows: move     Enter: open     Esc: back"
+        else:
+            hints = "Tab / arrows: move     Enter: open or continue     Esc: back"
+        # The first screen has nowhere to go back to, so do not offer it.
+        if self.page == 0:
+            hints = hints.replace("     Esc: back", "")
         d.text((pad, height - pad - f_hint.size), hints, font=f_hint, fill=DIM)
         return img
 
@@ -997,16 +1586,22 @@ class Installer:
         d.text((bar_x1 - d.textlength(pct, font=f_step), bar_y + bar_h + 16),
                pct, font=f_step, fill=LIME)
         if self.failed and self.progress:
-            # the error is a log line, not a bar label: keep it on the page margin
-            # and cut it to what the page can actually show
+            # Show the TAIL, not just the last line: the useful message is often a
+            # few lines above the final "failed (exit N)", and the old screen showed
+            # one truncated line and pointed at a log in /run that the user had no
+            # way to read (2026-11-30 audit).
             room = int((width - 2 * pad) / max(1, d.textlength("M", font=f_line)))
-            d.text((pad, bar_y + bar_h + 16 + f_step.size + 8),
-                   self.progress[-1][:room], font=f_line, fill=RED)
+            tail = [ln for ln in self.progress if ln.strip()][-5:]
+            ty = bar_y + bar_h + 16 + f_step.size + 8
+            for ln in tail:
+                d.text((pad, ty), ln[:room], font=f_line, fill=RED)
+                ty += f_line.size + 4
 
         f_hint = font(FONT_MONO, max(11, height // 64))
         if self.done:
             if self.failed:
-                hint = "the log is in /run/kubeos-installer/install.log"
+                hint = ("S: shell (read the log)   Enter: reboot   "
+                        "log: /run/kubeos-installer/install.log")
             elif self.reboot_at:
                 left = max(0, int(self.reboot_at - time.time()))
                 hint = "rebooting in %d s - Enter: reboot now" % left
@@ -1050,15 +1645,31 @@ class Installer:
             return
         code = ev[1]
         if self.dropdown:
+            f = self.screen().fields[self.dropdown["field"]]
             if code == KEY_DOWN:
-                self.dropdown["index"] = min(len(self.screen().fields[self.dropdown["field"]].options) - 1,
-                                             self.dropdown["index"] + 1)
+                self.move_match(1)
             elif code == KEY_UP:
-                self.dropdown["index"] = max(0, self.dropdown["index"] - 1)
+                self.move_match(-1)
             elif code == KEY_ENTER:
-                self.close_dropdown(pick=True)
+                # With a filter that matches nothing there is no row to pick, and
+                # picking the stale highlight would silently select a country the
+                # user never asked for. Close without changing the answer.
+                self.close_dropdown(pick=bool(f.matches or not f.filterable))
             elif code == KEY_ESC:
-                self.close_dropdown(pick=False)
+                # First Esc clears the filter, the second closes: one mistyped
+                # letter must not throw away the field's current value.
+                if f.filterable and f.query:
+                    f.reset_filter()
+                    f.matches = f.filter_options()
+                else:
+                    self.close_dropdown(pick=False)
+            elif code == KEY_BACKSPACE:
+                if f.filter_backspace():
+                    self.refilter(f)
+            else:
+                ch = self.input.char(code)
+                if ch and f.type_filter(ch):
+                    self.refilter(f)
             return
         if code == KEY_TAB:
             self.move(1)
@@ -1091,8 +1702,21 @@ class Installer:
         else:
             ch = self.input.char(code)
             f = self.focused_field()
-            if ch and f:
-                f.type_char(ch)
+            if f and f.kind == "check" and code == KEY_SPACE:
+                # Space is the usual way to tick a box; on a text field it is a
+                # character, which is why this is not handled globally.
+                self.toggle_check(f)
+            elif ch and f:
+                if f.kind == "select" and f.filterable:
+                    # Typing on a filterable select opens it with the filter
+                    # already applied: nobody should have to press Enter first to
+                    # start searching a 248-entry list (user, 2026-11-30).
+                    self.open_dropdown()
+                    if self.dropdown:
+                        f.type_filter(ch)
+                        self.refilter(f)
+                else:
+                    f.type_char(ch)
 
     def click(self):
         x, y = self.mouse
@@ -1107,7 +1731,15 @@ class Installer:
                     self.set_focus(payload)
                     f = self.screen().fields[payload]
                     if f.kind == "select":
-                        self.dropdown = {"field": payload, "index": f.index}
+                        # NOT a hand-built dropdown dict: open_dropdown() is what
+                        # fills in `matches` (the filtered rows) and `rect` (where
+                        # to draw the panel). Building the dict here left both
+                        # empty, so a mouse click showed "no match for """ and drew
+                        # the panel at a fixed spot instead of under the field
+                        # (measured 2026-11-30 on the first ISO with type-to-filter).
+                        self.open_dropdown()
+                    elif f.kind == "check":
+                        self.toggle_check(f)
                 return
 
     def reboot(self):
@@ -1165,6 +1797,9 @@ class Installer:
                     elif self.done and ev[0] == "key" and ev[1] == KEY_ENTER:
                         self.reboot_at = None
                         self.reboot()
+                    elif (self.done and self.failed and ev[0] == "key"
+                          and LETTERS.get(ev[1]) == "s"):
+                        self.open_shell()
                 continue
             # Redraw only when something happened: a full render is a background
             # copy plus every field, and doing it 20 times a second for an idle
@@ -1187,7 +1822,52 @@ class Installer:
             if moved and not dirty:
                 self.present(page)
 
+    def open_shell(self):
+        """Hand the console to a root shell after a failed install.
+
+        The failure screen used to point at a log in /run with no way to read it:
+        getty@tty1 is conditioned out during an install, so there was no shell
+        anywhere on the local console (2026-11-30 audit). The installer owns tty1
+        in KD_GRAPHICS mode, so it gives the VT back to text mode and execs a
+        shell; the log is right there, and the user can inspect the disk before
+        deciding to retry or reboot.
+        """
+        try:
+            Console().mode(False)
+        except OSError:
+            pass
+        try:
+            os.execv("/bin/sh", ["/bin/sh", "-i"])
+        except OSError as exc:
+            self.progress.append("could not start a shell: %s" % exc)
+
     # -- the install -----------------------------------------------------------
+    def request_install(self):
+        """Install is a two-step button: the first press only says what it destroys.
+
+        The review page used to go straight from "Nothing has been written to disk
+        yet" to `sgdisk --zap-all`, and nothing anywhere mentioned that the disk
+        would be erased - including an existing OS on it (2026-11-30 audit). The
+        second press is on a button that now reads "Erase and install".
+        """
+        # Preflight: Kubernetes needs ~2 GiB for the control plane alone. Below
+        # that the install succeeds and the node never becomes Ready, which is a
+        # 10-minute dead end with no explanation (2026-11-30 audit).
+        ram = machine_ram_gib()
+        if ram and ram < RAM_MIN_GIB:
+            self.message = ("This machine has %.1f GiB RAM; KubeOS needs at least "
+                            "%d GiB" % (ram, RAM_MIN_GIB))
+            return
+        disk = (self.answers().get("Disk") or "").split()
+        disk = disk[0] if disk else "the selected disk"
+        if not self.confirm_erase:
+            self.confirm_erase = True
+            # The page already carries the red "This will ERASE <disk>" line, so
+            # the footer only says what to do next instead of repeating it.
+            self.message = "Press Install again to confirm."
+            return
+        self.start_install()
+
     def start_install(self):
         out = "/run/kubeos-installer"
         os.makedirs(out, exist_ok=True)
@@ -1245,23 +1925,83 @@ def main(argv):
             ASSETS = argv[argv.index("--assets") + 1]
         os.makedirs(out, exist_ok=True)
         app = Installer(fb=None, demo=True)
+
+        def _page(title):
+            """Index of the screen whose title starts with <title>. The licence
+            screen is prepended, so hardcoded page numbers rot - look them up."""
+            for i, sc in enumerate(app.screens):
+                if sc.title.startswith(title):
+                    return i
+            return 0
+
         for i in range(len(app.screens)):
             app.page = i
             app.set_focus(0)
             app.render(1280, 800).save(os.path.join(out, "page-%d.png" % (i + 1)))
         # a dropdown and the progress screen, so both can be reviewed
-        app.page = 1
+        app.page = _page("Network")
         app.set_focus(0)
         app.render(1280, 800)          # first pass fills self.hit with the rects
         app.open_dropdown()
         app.render(1280, 800).save(os.path.join(out, "page-dropdown.png"))
         app.dropdown = None
+        # the type-to-filter dropdown on the language page, with "ind" typed into
+        # Country, so the design can be reviewed without booting the ISO
+        app.page = _page("Language")
+        app.set_focus(1)               # Country
+        app.render(1280, 800)          # first pass fills self.hit with the rects
+        app.open_dropdown()
+        _country = app.screen().fields[1]
+        for _ch in "ind":
+            _country.type_filter(_ch)
+        app.refilter(_country)
+        app.render(1280, 800).save(os.path.join(out, "page-filter.png"))
+        app.close_dropdown(pick=False)
+        # the Account page with the Show-password box ticked, so the tick and the
+        # revealed characters can be reviewed without booting the ISO
+        app.page = _page("Account")
+        app.set_focus(0)
+        _acct = app.screen().fields
+        _acct[0].value, _acct[1].value = "kubeos-demo", "kubeos-demo"
+        _acct[2].value = "admin@kubeos.in"
+        app.toggle_check(_acct[3])
+        app.render(1280, 800).save(os.path.join(out, "page-account.png"))
+        app.toggle_check(_acct[3])
+        # the Network page refusing the default hostname, so the warning can be
+        # reviewed without booting the ISO
+        app.page = _page("Network")
+        app.set_focus(4)
+        app.render(1280, 800)
+        app.next_page()                  # sets self.message from validate()
+        app.render(1280, 800).save(os.path.join(out, "page-hostname-warning.png"))
+        app.message = ""
+        # the Review page after the first Install press: the erase warning and the
+        # button that now says what the second press does
+        app.page = len(app.screens) - 1
+        app.set_focus(0)
+        app.render(1280, 800)            # fills self.hit
+        app.request_install()
+        app.render(1280, 800).save(os.path.join(out, "page-review-confirm.png"))
+        app.confirm_erase = False
+        app.message = ""
+        # a failed install, so the failure screen can be reviewed
+        app.installing = True
+        app.done = True
+        app.failed = True
+        app.step_no, app.step_total = 3, 12
+        app.step_label = "Install failed"
+        app.progress = [
+            "kubeos-install: $ pvcreate -y -ff /dev/nvme0n13",
+            "kubeos-install:   Device /dev/nvme0n13 not found.",
+            "kubeos-install: FAILED: pvcreate failed (exit 5)",
+        ]
+        app.render_progress(1280, 800).save(os.path.join(out, "page-failed.png"))
         app.installing = True
         app.progress = [
             "kubeos-install: target /dev/nvme0n1, live root /run/live/medium/live/filesystem.squashfs",
             "kubeos-install: partitioning /dev/nvme0n1 (GPT: bios_grub, EFI, LVM)",
-            "kubeos-install: LVM: /dev/nvme0n1p3 -> kubeos-vg, lv-swap 4G, lv-root 32G",
-            "kubeos-install: filesystems: ext4 on lv-root, swap on lv-swap, vfat on the EFI partition",
+            "kubeos-install: LVM: /dev/nvme0n1p3 -> kubeos-vg, lv-root 32G",
+            "kubeos-install: filesystems: ext4 on lv-root, vfat on the EFI partition",
             "kubeos-install: copying the live root onto the disk (this is the long step)",
             "kubeos-install: writing hostname, hosts, fstab, network and account",
             "kubeos-install: installing GRUB for BIOS and UEFI",
