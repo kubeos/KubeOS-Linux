@@ -40,7 +40,7 @@
 #                      quiet splash loglevel=3 keeps the boot silent except for
 #                      warnings (see AGENTS.md section 14).
 #   image identity     --image-name names the FILES that come out of the build
-#                      (kubeos-0.1.0-alpha-amd64.iso; live-build appends
+#                      (kubeos-0.2.0-alpha-amd64.iso; live-build appends
 #                      -ARCH and, for --binary-image iso-hybrid, ".hybrid.iso" -
 #                      tools/rename-iso.sh strips that ".hybrid" infix from
 #                      auto/build once the build is done, because --binary-image
@@ -50,7 +50,7 @@
 #                      KEEP THE VERSION IN STEP with VERSION_ID= in
 #                      config/includes.chroot/etc/os-release (VERSION= carries the
 #                      SemVer pre-release suffix, so it is VERSION_ID that matches
-#                      the file name: 0.1.0 -> kubeos-0.1.0-alpha).
+#                      the file name: 0.2.0 -> kubeos-0.2.0-alpha).
 #                      The --iso-* options set what /dev/cdrom, UDisks and the
 #                      ISO9660 label show (that is a separate field: the volume
 #                      label keeps the capitalised product name).
@@ -94,7 +94,7 @@
 #                      --image-name leaves the PREVIOUS release's ISO in the build directory
 #                      for ever, looking like a clean that did not clean (measured 2026-11-13:
 #                      live-image-amd64.iso survived every `lb clean --purge` after the rename
-#                      to kubeos-0.1.0-alpha). Remove the old file by hand once:
+#                      to kubeos-0.2.0-alpha). Remove the old file by hand once:
 #                          rm -f live-image-amd64*
 #
 # see 'man lb config' for the full option list.
@@ -113,10 +113,10 @@ lb config noauto \
 --cache-packages false \
 --archive-areas "main contrib non-free non-free-firmware" \
 --parent-archive-areas "main contrib non-free non-free-firmware" \
---image-name "kubeos-0.1.0-alpha" \
+--image-name "kubeos-0.2.0-alpha" \
 --iso-application "KubeOS Linux" \
 --iso-publisher "KubeOS" \
---iso-volume "KubeOS 0.1.0 alpha Live" \
+--iso-volume "KubeOS 0.2.0 alpha Live" \
 --source false \
 --bootappend-live "boot=live components systemd.ssh_auto=no quiet splash loglevel=3 console=ttyS0,115200n8 console=tty0" \
 --debootstrap-options "--include=apt-transport-https,ca-certificates,openssl" \

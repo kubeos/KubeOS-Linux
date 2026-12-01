@@ -47,6 +47,10 @@ net-tools
 # status 2" in the journal. Its disk use is capped by /etc/systemd/coredump.conf.d/99-kubeos.conf
 # (shipped by kubeos-base), because systemd's defaults are 32 GB for ONE dump and no total limit.
 systemd-coredump
+# needrestart: after unattended-upgrades installs a security fix, the running services
+# keep the OLD libraries until they are restarted. needrestart reports which ones (and
+# whether a reboot is needed) instead of leaving the node silently half-patched.
+needrestart
 # unattended-upgrades: security patches have to arrive without a human. Its policy is set by
 # kubeos-base (/etc/apt/apt.conf.d/52kubeos-unattended-upgrades.conf): trixie-security ONLY, and
 # the KubeOS and Kubernetes packages blacklisted so a pinned version can never move itself.
@@ -99,6 +103,10 @@ memtest86+
 grub2-common
 grub-pc-bin
 grub-efi-amd64-bin
+# efibootmgr: grub-install calls it to create the firmware's NVRAM boot entry. Without
+# it the UEFI install only writes the removable fallback /EFI/BOOT/BOOTX64.EFI, which
+# some firmware never boots on its own (2026-12-01 review).
+efibootmgr
 
 #Section: KubeOS
 # KubeOS's own content arrives as packages from https://repo.kubeos.in (see
