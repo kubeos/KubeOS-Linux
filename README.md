@@ -8,7 +8,7 @@ join it as worker nodes from the dashboard.
 
 KubeOS is built for operators running container workloads on their own hardware.
 
-**Current release:** 0.1.0 alpha (Orhan)
+**Current release:** 0.2.0 alpha (Orhan)
 
 ![The KubeOS dashboard: Helm and Rebalance](dashboard.gif)
 
