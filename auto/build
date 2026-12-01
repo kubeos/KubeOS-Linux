@@ -40,3 +40,16 @@ fi
 if ! sh tools/rename-iso.sh .; then
     printf '%s\n' "kubeos-build: WARNING: the image kept live-build's '.hybrid' name"
 fi
+
+# Emit the build manifest next to the ISO: the exact package versions this build
+# installed, so two builds of the same commit can be compared. A failure here must
+# warn, never abort and never make a good ISO look like a failed build.
+for iso in kubeos-*.iso; do
+    [ -f "$iso" ] || continue
+    manifest="${iso%.iso}.packages"
+    if chroot chroot dpkg-query -W > "$manifest" 2>/dev/null; then
+        printf '%s\n' "kubeos-build: wrote $manifest"
+    else
+        printf '%s\n' "kubeos-build: WARNING: could not write $manifest" >&2
+    fi
+done

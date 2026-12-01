@@ -30,6 +30,10 @@ Wants=systemd-udev-settle.service plymouth-quit-wait.service
 
 [Service]
 Type=simple
+# The installer writes /run/kubeos-installer/answers.json, which carries the root
+# password in clear text. 0077 makes every file it creates private; the engine
+# removes the answers file after reading it.
+UMask=0077
 ExecStart=/usr/bin/kubeos-installer
 StandardInput=tty
 StandardOutput=tty

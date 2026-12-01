@@ -27,7 +27,8 @@ smartmontools
 ethtool
 # iw: the wireless counterpart of ethtool (scan, link quality, channel). nmcli can
 # scan without it, but nothing installs iw by default and every wifi debugging
-# session starts with it.
+# session starts with it. Wi-Fi is a post-install internet option, not the install
+# or cluster interface (the installer offers wired adapters only).
 iw
 # Operator toolkit: what an admin actually reaches for when something is wrong. Measured on
 # a node on 2026-11-20: curl 518 KB, jq 125 KB, unzip 387 KB, htop ~200 KB, strace ~1 MB,
@@ -140,11 +141,12 @@ kubeos-firewall
 kubeos-base
 
 #Containerization
-containerd.io
-# Owns /etc/containerd/config.toml: generated from `containerd config default` and patched for the
+# kubeos-containerd pins containerd.io (= 2.4.2-4~debian.13~trixie) and owns
+# /etc/containerd/config.toml: generated from `containerd config default` and patched for the
 # systemd cgroup driver and the release's sandbox image. Was hook 9060 until 2026-11-20 - a build
 # hook cannot help a node whose containerd.io package is upgraded, and containerd.io's own conffile
-# disables the CRI plugin and has no `imports` line, so a drop-in cannot fix it either.
+# disables the CRI plugin and has no `imports` line, so a drop-in cannot fix it either. The deb is
+# mirrored in repo.kubeos.in; the Docker repository is not configured on a node.
 kubeos-containerd
 # needed by kube-proxy and the kubeadm preflight checks on the installed node
 conntrack
@@ -167,8 +169,10 @@ kubeos-kubernetes
 #Kubernetes Package manager
 # Nothing in KubeOS uses helm (the dashboard is a host release, not a chart), but it is kept
 # deliberately: operators deploy their own charts from a node, and 64 MB is cheap next to
-# asking them to install it on an offline appliance.
-helm
+# asking them to install it on an offline appliance. kubeos-helm pins helm (= 4.3.0-1), the
+# version the dashboard's Helm page was tested against, and the deb is mirrored in
+# repo.kubeos.in; the Helm repository is not configured on a node.
+kubeos-helm
 
 #Section: Kernel/boot/init
 # linux-headers-amd64 was removed on 2026-11-07: nothing on a CLI node builds
@@ -222,16 +226,19 @@ network-manager
 #   firmware-linux-free   96 KiB, the remaining free licenced firmware
 #   firmware-realtek      19 MiB, r8169/r8125 - the wired NICs a node actually has
 #
-# Per-deployment additions, e.g. for a wifi install or a Mellanox/NVIDIA box:
+# Per-deployment additions, e.g. for a machine that also has Wi-Fi, or a
+# Mellanox/NVIDIA box:
 #   apt install firmware-iwlwifi firmware-atheros firmware-brcm80211
 #   apt install firmware-mellanox-spectrum firmware-nvidia-graphics
 firmware-linux-free
 firmware-realtek
-# Wireless, added 2026-11-07 after the firmware trim was reviewed: a node whose
-# only uplink is wifi must still work AFTER installation (the installer itself has
-# no wpa_supplicant, so installation needs a cable - see HANDOFF.md 10.4). These
-# three cover the overwhelming majority of laptop cards; add firmware-mediatek
-# (+46 MiB) or firmware-libertas if a specific machine needs them.
+# Wireless, added 2026-11-07 after the firmware trim was reviewed: KubeOS installs
+# over a WIRED network (the installer offers Ethernet adapters only and the engine
+# writes a wired profile), but a machine that also has Wi-Fi must be able to use it
+# for internet AFTER installation (nmcli). The installer has no Wi-Fi configuration
+# page, so installation itself needs a cable. These three cover the overwhelming
+# majority of laptop cards; add firmware-mediatek (+46 MiB) or firmware-libertas if
+# a specific machine needs them.
 firmware-iwlwifi
 firmware-atheros
 firmware-brcm80211

@@ -782,18 +782,21 @@ class Installer:
     @staticmethod
     def adapters(demo=False):
         if demo:
-            return ["enp1s0  Ethernet", "wlxccd29b38f7aa  Wi-Fi"]
+            return ["enp1s0  Ethernet"]
         found = []
         skip = ("lo", "docker", "veth", "virbr", "vnet", "tun", "tap", "br-", "dummy")
         for name in sorted(os.listdir("/sys/class/net")):
             if name.startswith(skip):
                 continue
             base = os.path.join("/sys/class/net", name)
-            # Name and kind only: the MAC address and the "up" state were noise in
-            # a field that exists to pick an adapter (user, 2026-11-29).
-            kind = "Wi-Fi" if os.path.isdir(os.path.join(base, "wireless")) else "Ethernet"
-            found.append("%s  %s" % (name, kind))
-        return found or ["no network adapter found"]
+            # KubeOS installs over a WIRED network: the installer has no SSID/password
+            # page and the engine writes an ethernet profile. A wireless adapter is
+            # therefore not offered as the cluster interface; Wi-Fi is configured
+            # after install (nmcli) for internet, not for the install itself.
+            if os.path.isdir(os.path.join(base, "wireless")):
+                continue
+            found.append("%s  Ethernet" % name)
+        return found or ["no wired network adapter found"]
 
     @staticmethod
     def current_network():
@@ -1111,6 +1114,14 @@ class Installer:
             if not s.fields[0].value:
                 return "Tick the box to accept the licence terms"
         if s.title.startswith("Network"):
+            adapter = s.fields[0].value.strip()
+            name = adapter.split()[0] if adapter else ""
+            if not name or adapter.startswith("no wired network adapter"):
+                return ("No wired network adapter found. KubeOS installs over a "
+                        "wired network; connect a cable and re-run the installer.")
+            if os.path.isdir("/sys/class/net/%s/wireless" % name):
+                return ("%s is a wireless adapter. KubeOS installs over a wired "
+                        "network; connect a cable and re-run the installer." % name)
             cidr = s.fields[1].value.strip()
             parsed = parse_cidr(cidr)
             if parsed is None:
@@ -1931,8 +1942,12 @@ class Installer:
         out = "/run/kubeos-installer"
         os.makedirs(out, exist_ok=True)
         answers_path = os.path.join(out, "answers.json")
-        with open(answers_path, "w") as fh:
+        # The answers contain the root password in clear text: create the file 0600
+        # (the unit also sets UMask=0077) and let the engine unlink it after reading.
+        fd = os.open(answers_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
             json.dump(self.answers(), fh, indent=2)
+        os.chmod(answers_path, 0o600)
         disk = (self.answers().get("Disk") or "").split()
         disk = disk[0] if disk else ""
         self.installing = True
