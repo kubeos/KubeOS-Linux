@@ -207,8 +207,19 @@ class Engine:
         if all(pv.startswith(self.target) for pv in pvs_on_vg):
             self.log("removing the leftover volume group %s (it lives on %s, which "
                      "is about to be wiped)" % (VG, self.target))
-            self.run(["vgchange", "-an", VG], check=False)
-            self.run(["vgremove", "-f", VG], check=False)
+            rc = self.run(["vgchange", "-an", VG], check=False)
+            if rc != 0:
+                raise RuntimeError(
+                    "cannot deactivate the leftover volume group %s: a logical "
+                    "volume is still mounted or open. Unmount it or reboot, then "
+                    "re-run the installer - refusing to wipe %s while its LV is in "
+                    "use." % (VG, self.target))
+            rc = self.run(["vgremove", "-f", VG], check=False)
+            if rc != 0:
+                raise RuntimeError(
+                    "cannot remove the leftover volume group %s: it is still in "
+                    "use. Unmount it or reboot, then re-run the installer - "
+                    "refusing to wipe %s." % (VG, self.target))
             return
         raise RuntimeError(
             "a volume group named %s already exists on this machine (%s), and it is "
@@ -470,6 +481,16 @@ class Engine:
         dns = self.a.get("DNS server", "")
         if not cidr:
             return
+        # Defense in depth: the installer offers wired adapters only, but an edited
+        # answers.json must not be able to write an ethernet profile for a wireless
+        # interface (the node would have no network after reboot).
+        if not name or not os.path.isdir("/sys/class/net/%s" % name):
+            raise RuntimeError("network adapter %r does not exist" % name)
+        if os.path.isdir("/sys/class/net/%s/wireless" % name):
+            raise RuntimeError(
+                "refusing to install over a wireless adapter (%s): KubeOS writes a "
+                "wired NetworkManager profile and the installer has no Wi-Fi page; "
+                "connect a cable and re-run" % name)
         conf = ("[connection]\n"
                 "id=kubeos\n"
                 "type=ethernet\n"
@@ -1051,24 +1072,37 @@ class Engine:
                      "boot/efi", "boot", ""):
             self.run(["umount", "-R", "/target/" + path] if path else ["umount", "/target"],
                      check=False)
+        # Deactivate the VG after the mounts are gone, so a failed install does not
+        # leave it active for the next run to trip over. A failure here is only a
+        # warning: the install is already ending, and free_volume_group() refuses to
+        # wipe the disk while the VG is still in use.
+        rc = self.run(["vgchange", "-an", VG], check=False)
+        if rc != 0:
+            self.log("WARNING: could not deactivate %s; a retry will refuse to wipe "
+                     "the disk until it is unmounted or the machine is rebooted" % VG)
 
     # -- the whole thing -------------------------------------------------------
     def install(self):
         self.check()
-        self.partition()
-        self.lvm()
-        self.filesystems()
-        self.mount_target()
-        self.copy_root()
-        self.bind_mounts()
-        self.configure()
-        self.prepare()
-        self.storage_pool()
-        self.strip_live()
-        self.bootloader()
-        self.verify()
-        self.save_log()
-        self.unmount()
+        try:
+            self.partition()
+            self.lvm()
+            self.filesystems()
+            self.mount_target()
+            self.copy_root()
+            self.bind_mounts()
+            self.configure()
+            self.prepare()
+            self.storage_pool()
+            self.strip_live()
+            self.bootloader()
+            self.verify()
+            self.save_log()
+        finally:
+            # A failed install must not leave /target mounted or the VG active: a
+            # retry would otherwise zap a disk whose LV is still mounted (2026-12-02
+            # audit). unmount() also deactivates the VG.
+            self.unmount()
         self.progress("Finishing...")
         self.log("install finished")
 
@@ -1083,6 +1117,13 @@ def main(argv):
 
     with open(args.answers) as fh:
         answers = json.load(fh)
+    # The answers file carries the root password in clear text. Read it, then remove
+    # it: /run is tmpfs, but the file must not stay readable for the rest of the live
+    # session (the installer writes it 0600).
+    try:
+        os.unlink(args.answers)
+    except OSError:
+        pass
 
     engine = Engine(answers, args.target, dry_run=args.dry_run,
                     squashfs=args.squashfs)
