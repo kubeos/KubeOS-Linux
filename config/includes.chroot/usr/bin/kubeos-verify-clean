@@ -1,0 +1,298 @@
+#!/bin/sh
+# KubeOS: prove that an installed system carries no live-session leftovers.
+#
+# WHEN   The installer engine, on the mounted target, before it reports "complete":
+#            kubeos-verify-clean --root /target
+#        It is an INSTALLER TOOL: after a successful check the engine deletes it
+#        (and the ISO-identity record) from the installed system, so the disk
+#        carries no copy. The no-argument form below still works if you copy the
+#        script onto a machine yourself.
+# WHY    The installed root is a copy of the LIVE root, so live-boot, live-config,
+#        live-tools, their initramfs hook and the live account can all survive an
+#        install. A test VM on 2026-12-01 still had
+#            rc live-boot live-config live-config-systemd live-tools
+#            ii live-boot-initramfs-tools live-boot-doc live-config-doc
+#        because the engine used `dpkg -r` on four names. This script is the
+#        definition of "clean": every line is PASS or FAIL, and the exit status is
+#        0 only when every check passed.
+# SAFE   Read-only. It changes nothing, so it is safe to run at any time.
+#
+# The ISO's own identity is recorded by the installer in
+# /var/lib/kubeos/iso-identity (ISO_MACHINE_ID=..., ISO_SSH_FINGERPRINTS=...);
+# check 7 compares against it when it is present.
+set -u
+
+LIVE_USER=user
+LIVE_PKGS='live-boot|live-config|live-tools'
+IDENTITY_FILE=/var/lib/kubeos/iso-identity
+
+usage() {
+    cat <<'EOF'
+usage: kubeos-verify-clean [--root DIR]
+
+  (no arguments)  check the running system (only if you copied the script here)
+  --root DIR      check an installed system mounted at DIR (the installer does this)
+
+Exit status: 0 = every check PASS, 1 = at least one FAIL, 2 = bad usage.
+EOF
+}
+
+ROOT=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            if [ $# -lt 2 ]; then
+                echo "kubeos-verify-clean: --root needs a directory" >&2
+                exit 2
+            fi
+            ROOT="${2%/}"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "kubeos-verify-clean: unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+if [ -n "$ROOT" ] && [ ! -d "$ROOT" ]; then
+    echo "kubeos-verify-clean: $ROOT is not a directory" >&2
+    exit 2
+fi
+
+FAILS=0
+pass() { printf 'PASS  %s\n' "$*"; }
+fail() { printf 'FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
+note() { printf '      %s\n' "$*"; }
+
+# ---------------------------------------------------------------------------
+# 1. No live-boot / live-config / live-tools package in ANY state.
+#    `rc` counts: a removed-but-not-purged package still leaves its conffiles and
+#    its maintainer scripts behind, and `ii` is worse - live-boot-initramfs-tools
+#    keeps injecting its hook into every initramfs.
+# ---------------------------------------------------------------------------
+ADMINDIR="$ROOT/var/lib/dpkg"
+if [ ! -d "$ADMINDIR" ]; then
+    fail "no dpkg database at $ADMINDIR"
+else
+    LIVE_FOUND=$(dpkg-query --admindir="$ADMINDIR" -W \
+                     -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null \
+                 | awk '$1 ~ /^[a-z]/ {print $1, $2}' \
+                 | grep -Ei "$LIVE_PKGS" || true)
+    if [ -z "$LIVE_FOUND" ]; then
+        pass "no live-boot/live-config/live-tools package (any state)"
+    else
+        fail "live packages are still in the dpkg database:"
+        printf '%s\n' "$LIVE_FOUND" | sed 's/^/      /'
+    fi
+    CAL_FOUND=$(dpkg-query --admindir="$ADMINDIR" -W \
+                    -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null \
+                | awk '$1 ~ /^[a-z]/ {print $1, $2}' \
+                | grep -Ei 'calamares' || true)
+    if [ -z "$CAL_FOUND" ]; then
+        pass "no calamares package (any state)"
+    else
+        fail "calamares is still in the dpkg database:"
+        printf '%s\n' "$CAL_FOUND" | sed 's/^/      /'
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 2. The initramfs must not carry live-boot's hook or scripts.
+#    `livepatch` is a kernel subsystem, not the live session, so it is excluded.
+# ---------------------------------------------------------------------------
+INITRDS=$(ls "$ROOT"/boot/initrd.img-* 2>/dev/null || true)
+if [ -z "$INITRDS" ]; then
+    fail "no initramfs in $ROOT/boot"
+elif ! command -v lsinitramfs >/dev/null 2>&1; then
+    fail "lsinitramfs is not installed; cannot inspect the initramfs"
+else
+    LIVE_IN_INITRD=""
+    # shellcheck disable=SC2086  # initrd names never contain spaces
+    for img in $INITRDS; do
+        HITS=$(lsinitramfs "$img" 2>/dev/null | grep -i live | grep -vi 'livepatch' || true)
+        if [ -n "$HITS" ]; then
+            LIVE_IN_INITRD="$LIVE_IN_INITRD
+$img:
+$HITS"
+        fi
+    done
+    if [ -z "$LIVE_IN_INITRD" ]; then
+        pass "no live-boot/live-config file in any initramfs"
+    else
+        fail "the initramfs still carries live files:"
+        printf '%s\n' "$LIVE_IN_INITRD" | sed 's/^/      /'
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 3. The kernel command line must not ask for a live medium.
+#    On the running system that is /proc/cmdline; on a mounted target it is the
+#    linux lines of the generated grub.cfg (the target is not booted).
+# ---------------------------------------------------------------------------
+if [ -z "$ROOT" ]; then
+    CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
+    CMDLINE_SRC=/proc/cmdline
+else
+    CMDLINE=$(awk '/^[[:space:]]*linux(efi)?[[:space:]]/ {print}' \
+                  "$ROOT/boot/grub/grub.cfg" 2>/dev/null || true)
+    CMDLINE_SRC="$ROOT/boot/grub/grub.cfg (linux lines)"
+fi
+if [ -z "$CMDLINE" ]; then
+    fail "no kernel command line found in $CMDLINE_SRC"
+else
+    BAD_TOKENS=""
+    printf '%s\n' "$CMDLINE" | grep -qE 'boot=live' && BAD_TOKENS="$BAD_TOKENS boot=live"
+    printf '%s\n' "$CMDLINE" | grep -qE '(^|[[:space:]])toram([[:space:]]|$)' && BAD_TOKENS="$BAD_TOKENS toram"
+    printf '%s\n' "$CMDLINE" | grep -qE '(^|[[:space:]])components([[:space:]]|$)' && BAD_TOKENS="$BAD_TOKENS components"
+    printf '%s\n' "$CMDLINE" | grep -qE 'persistence' && BAD_TOKENS="$BAD_TOKENS persistence"
+    if [ -z "$BAD_TOKENS" ]; then
+        pass "no boot=live/toram/components/persistence in $CMDLINE_SRC"
+    else
+        fail "live-session arguments in $CMDLINE_SRC:$BAD_TOKENS"
+        printf '%s\n' "$CMDLINE" | sed 's/^/      /'
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 4. / must be a real filesystem on a real device, not the live overlay.
+# ---------------------------------------------------------------------------
+if [ -z "$ROOT" ]; then
+    MOUNT_TARGET=/
+else
+    MOUNT_TARGET="$ROOT"
+fi
+# head -n 1: findmnt prints one line per stacked mount over the same path, and
+# the first one is the filesystem that actually carries it.
+MOUNT=$(findmnt -n -o FSTYPE,SOURCE --target "$MOUNT_TARGET" 2>/dev/null | head -n 1 || true)
+if [ -z "$MOUNT" ]; then
+    fail "findmnt cannot see $MOUNT_TARGET"
+else
+    FSTYPE=${MOUNT%% *}
+    SOURCE=${MOUNT#* }
+    case "$FSTYPE" in
+        overlay|squashfs|aufs|tmpfs|ramfs)
+            fail "$MOUNT_TARGET is $FSTYPE on $SOURCE (a live filesystem)"
+            ;;
+        *)
+            case "$SOURCE" in
+                /dev/*)
+                    pass "$MOUNT_TARGET is $FSTYPE on $SOURCE"
+                    ;;
+                *)
+                    fail "$MOUNT_TARGET is $FSTYPE on $SOURCE (not a disk partition)"
+                    ;;
+            esac
+            ;;
+    esac
+fi
+
+# ---------------------------------------------------------------------------
+# 5. The live directories must be gone.
+#    /run/live is a tmpfs that live-boot creates at boot, so it must not exist on
+#    the installed system either. In --root mode /run is the LIVE session's tmpfs
+#    bind-mounted into the target, so it is skipped there (it is not on the disk).
+# ---------------------------------------------------------------------------
+LIVE_DIRS=""
+for d in etc/live usr/lib/live run/live; do
+    if [ ! -e "$ROOT/$d" ] && [ ! -L "$ROOT/$d" ]; then
+        continue
+    fi
+    if [ "$d" = "run/live" ] && [ -n "$ROOT" ] && findmnt -n "$ROOT/run" >/dev/null 2>&1; then
+        note "skipped $ROOT/run/live: /run is the live session's tmpfs, not the disk"
+        continue
+    fi
+    LIVE_DIRS="$LIVE_DIRS $ROOT/$d"
+done
+if [ -L "$ROOT/lib" ]; then
+    note "$ROOT/lib is a symlink (merged /usr); /lib/live is $ROOT/usr/lib/live"
+elif [ -e "$ROOT/lib/live" ]; then
+    LIVE_DIRS="$LIVE_DIRS $ROOT/lib/live"
+fi
+if [ -z "$LIVE_DIRS" ]; then
+    pass "no /etc/live, /lib/live or /run/live"
+else
+    fail "live directories still exist:$LIVE_DIRS"
+fi
+
+# ---------------------------------------------------------------------------
+# 6. No autologin and no passwordless sudo for the live account.
+# ---------------------------------------------------------------------------
+AUTOLOGIN_FILES=$(find "$ROOT/etc/systemd/system" -name '*autologin*' 2>/dev/null || true)
+AUTOLOGIN_CMDLINE=$(grep -rIl -- '--autologin' "$ROOT/etc/systemd/system" 2>/dev/null || true)
+if [ -z "$AUTOLOGIN_FILES$AUTOLOGIN_CMDLINE" ]; then
+    pass "no autologin getty override"
+else
+    fail "autologin configuration is still present:"
+    printf '%s\n%s\n' "$AUTOLOGIN_FILES" "$AUTOLOGIN_CMDLINE" \
+        | grep -v '^$' | sort -u | sed 's/^/      /'
+fi
+
+if grep -qE "^${LIVE_USER}:" "$ROOT/etc/passwd" 2>/dev/null; then
+    fail "the live account '$LIVE_USER' still exists in $ROOT/etc/passwd"
+else
+    pass "the live account '$LIVE_USER' does not exist"
+fi
+
+SUDO_HITS=$(grep -rInE '^[^#]*NOPASSWD' "$ROOT/etc/sudoers" "$ROOT/etc/sudoers.d" 2>/dev/null \
+            | grep -E "(^|[^[:alnum:]_-])${LIVE_USER}([^[:alnum:]_-]|$)" || true)
+if [ -z "$SUDO_HITS" ]; then
+    pass "no NOPASSWD sudo rule for '$LIVE_USER'"
+else
+    fail "passwordless sudo for '$LIVE_USER' is still present:"
+    printf '%s\n' "$SUDO_HITS" | sed 's/^/      /'
+fi
+
+# ---------------------------------------------------------------------------
+# 7. The machine identity must be this machine's, not the ISO's.
+#    The ISO ships an EMPTY /etc/machine-id (hook 8060) and NO SSH host keys
+#    (hook 8050); the installer records what it found in iso-identity before it
+#    regenerates both, so "still the ISO's" can be checked literally.
+# ---------------------------------------------------------------------------
+IDENTITY="$ROOT$IDENTITY_FILE"
+ISO_MID=$(sed -n 's/^ISO_MACHINE_ID=//p' "$IDENTITY" 2>/dev/null | head -n 1)
+ISO_FPS=$(sed -n 's/^ISO_SSH_FINGERPRINTS=//p' "$IDENTITY" 2>/dev/null | head -n 1)
+
+MID=$(tr -d '[:space:]' < "$ROOT/etc/machine-id" 2>/dev/null || true)
+if ! printf '%s' "$MID" | grep -qE '^[0-9a-f]{32}$'; then
+    fail "/etc/machine-id is missing or not a 32-hex id"
+elif [ -n "$ISO_MID" ] && [ "$MID" = "$ISO_MID" ]; then
+    fail "/etc/machine-id is still the ISO's ($MID)"
+else
+    pass "/etc/machine-id is this machine's ($MID)"
+fi
+
+KEYS=$(ls "$ROOT"/etc/ssh/ssh_host_*_key 2>/dev/null || true)
+if [ -z "$KEYS" ]; then
+    fail "no SSH host keys in $ROOT/etc/ssh"
+else
+    FPS=""
+    # shellcheck disable=SC2086  # key paths never contain spaces
+    for k in $KEYS; do
+        FP=$(ssh-keygen -lf "$k" 2>/dev/null | awk '{print $2}')
+        if [ -n "$FP" ]; then
+            FPS="$FPS;$FP"
+        fi
+    done
+    FPS=${FPS#;}
+    if [ -z "$FPS" ]; then
+        fail "the SSH host keys cannot be read"
+    elif [ -n "$ISO_FPS" ] && [ "$FPS" = "$ISO_FPS" ]; then
+        fail "the SSH host keys are still the ISO's"
+    else
+        pass "SSH host keys are this machine's ($(printf '%s' "$FPS" | tr ';' ' '))"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+echo
+if [ "$FAILS" -eq 0 ]; then
+    echo "kubeos-verify-clean: PASS (all checks)"
+    exit 0
+fi
+echo "kubeos-verify-clean: FAIL ($FAILS check(s))"
+exit 1

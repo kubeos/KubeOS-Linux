@@ -147,8 +147,55 @@ def norm_country(name):
     return " ".join(name.split())
 
 
+# The country list (lists.json) uses the official ISO 3166 names, while the system's
+# iso3166.tab uses the short English names. norm_country() cannot bridge the
+# difference ("Türkiye" vs "Turkey", "United Kingdom" vs "Britain (UK)", "Russian
+# Federation" vs "Russia", ...), so 33 countries fell back to the FULL zone list
+# instead of their own (measured 2026-12-01: selecting Türkiye showed all 418 zones
+# instead of Europe/Istanbul). Map those names straight to their ISO code, which is
+# what zones_for_country() needs; the display names stay the official ones.
+COUNTRY_CODES = {
+    "American Samoa": "AS",
+    "Bonaire, Sint Eustatius and Saba": "BQ",
+    "Brunei Darussalam": "BN",
+    "Cabo Verde": "CV",
+    "Czechia": "CZ",
+    "Eswatini": "SZ",
+    "Falkland Islands (Malvinas)": "FK",
+    "French Southern Territories": "TF",
+    "Holy See (Vatican City State)": "VA",
+    "Korea, Democratic People's Republic of": "KP",
+    "Korea, Republic of": "KR",
+    "Lao People's Democratic Republic": "LA",
+    "Macao": "MO",
+    "Myanmar": "MM",
+    "Russian Federation": "RU",
+    "Saint Barthélemy": "BL",
+    "Saint Helena, Ascension and Tristan da Cunha": "SH",
+    "Saint Kitts and Nevis": "KN",
+    "Saint Lucia": "LC",
+    "Saint Martin (French part)": "MF",
+    "Saint Pierre and Miquelon": "PM",
+    "Saint Vincent and the Grenadines": "VC",
+    "Samoa": "WS",
+    "Sint Maarten (Dutch part)": "SX",
+    "Syrian Arab Republic": "SY",
+    "Timor-Leste": "TL",
+    "Turks and Caicos Islands": "TC",
+    "Türkiye": "TR",
+    "United Kingdom": "GB",
+    "United States Minor Outlying Islands": "UM",
+    "Viet Nam": "VN",
+    "Virgin Islands, British": "VG",
+    "Virgin Islands, U.S.": "VI",
+}
+
+
 def country_code(country):
     """The ISO 3166 code for a country name, or "" when it is not in iso3166.tab."""
+    country = country.strip()
+    if country in COUNTRY_CODES:
+        return COUNTRY_CODES[country]
     want = norm_country(country)
     try:
         with open(ISO3166_TAB) as fh:
@@ -205,9 +252,17 @@ Source:     https://github.com/kubeos/KubeOS-Linux
 "KubeOS" and the KubeOS logo identify this distribution only.
 No warranty, to the extent permitted by law."""
 
-# The smallest root that holds the OS plus its own updates. The container images
-# and pod data live on the separate data pool, so this is not the cluster's size.
-ROOT_MIN_GIB = 8
+# The smallest root that holds the OS, its own updates, the baked container images
+# (Flannel, pause, metrics-server, dashboard) and etcd's data. The pod-data pool is
+# separate, so this is not the cluster's size - but 8 GiB filled up and took etcd and
+# containerd with it, and the documented requirement is 20 GB, so 16 is the floor
+# (user, 2026-12-01: "fix it to 16GB").
+ROOT_MIN_GIB = 16
+
+# Space the installer's own partitions take OUTSIDE the VG: 1 MiB bios_grub +
+# 1 GiB /boot + 538 MiB EFI, rounded up to 2 GiB. The Data field and the fit check
+# subtract it, so the pod-data pool can never be sized larger than the VG really is.
+DISK_OVERHEAD_GIB = 2
 
 
 def ipv4_to_int(text):
@@ -874,7 +929,7 @@ class Installer:
                    [Field("Root password", "text", masked=True, secret=True),
                     Field("Repeat password", "text", masked=True, secret=True),
                     Field("Email address", "text", "",
-                          hint="optional: where this node sends its own alerts"),
+                          hint="where this node sends its own alerts"),
                     # Below the email field, as asked (user, 2026-11-30). Ticking it
                     # unmasks BOTH password fields, so a typo is caught here instead
                     # of at the login prompt after the install. No hint text: the
@@ -1046,8 +1101,8 @@ class Installer:
             minfree = int(s.fields[2].value or 0)
         except (ValueError, IndexError):
             return
-        # the bios_grub and EFI partitions sit outside the VG
-        left = gib - root - minfree - 0.5
+        # the bios_grub, /boot and EFI partitions sit outside the VG
+        left = gib - root - minfree - DISK_OVERHEAD_GIB
         s.fields[3].value = "%d" % max(0, int(left))
 
     def validate(self):
@@ -1108,16 +1163,20 @@ class Installer:
                 return "Root password must be at least 6 characters"
             if pw != again:
                 return "The two passwords do not match"
-            # The administrator address is OPTIONAL: it is only where this node
-            # sends its own alerts, not an account. It is checked for shape AND for
-            # a real domain extension, because a typo here means the node's alerts
-            # go nowhere and nobody finds out until the node is in trouble
-            # (user, 2026-11-30: "should only accept real email extensions").
+            # The administrator address is REQUIRED (user, 2026-12-01: "if user
+            # didn't enter any email address in email field and click next.. then
+            # installer should not proceed for next..and say to enter email
+            # address"). It is where this node sends its own alerts, not an account,
+            # and it is checked for shape AND for a real domain extension, because a
+            # typo here means the node's alerts go nowhere and nobody finds out until
+            # the node is in trouble (user, 2026-11-30: "should only accept real
+            # email extensions").
             email = s.fields[2].value.strip()
-            if email:
-                problem = email_problem(email)
-                if problem:
-                    return "Email address: " + problem
+            if not email:
+                return "Please enter an email address"
+            problem = email_problem(email)
+            if problem:
+                return "Email address: " + problem
         if s.title.startswith("Disk"):
             for f in s.fields[1:]:
                 if not f.readonly and not f.value.isdigit():
@@ -1134,8 +1193,8 @@ class Installer:
                 device, gib = "", 0.0
             if root < ROOT_MIN_GIB:
                 return "Root must be at least %d GiB" % ROOT_MIN_GIB
-            # the bios_grub and EFI partitions live outside the VG
-            if gib and root + minfree + 0.5 > gib:
+            # the bios_grub, /boot and EFI partitions live outside the VG
+            if gib and root + minfree + DISK_OVERHEAD_GIB > gib:
                 return ("Root %d + Minfree %d GiB do not fit on %s (%.1f GiB)"
                         % (root, minfree, device, gib))
         return ""

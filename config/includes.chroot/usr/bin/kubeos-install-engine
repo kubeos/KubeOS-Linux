@@ -23,9 +23,29 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 
 VG = "kubeos-vg"
+# The live-build account (live-config creates it at boot) and the packages that
+# make the installed root behave like a live medium. `dpkg -r` on four of these
+# names left the rest behind on a test VM (2026-12-01), so the list is complete
+# and the purge is `apt-get purge`, never `dpkg -r`.
+LIVE_USER = "user"
+LIVE_PACKAGES = (
+    "live-boot",
+    "live-boot-doc",
+    "live-boot-initramfs-tools",
+    "live-config",
+    "live-config-doc",
+    "live-config-systemd",
+    "live-tools",
+)
+# Anything whose name starts with this is the Calamares installer, which has no
+# business on a KubeOS disk either.
+LIVE_EXTRA_PREFIXES = ("calamares",)
+IDENTITY_RECORD = "/var/lib/kubeos/iso-identity"
 BOOT_MB = 1          # bios_grub area for GRUB's core image
+BOOTFS_MB = 1024     # separate /boot (ext4, outside LVM) so GRUB needs no LVM
 EFI_MB = 538         # same size Debian's own efi-boot-lvm-root recipe uses
 SQUASH_CANDIDATES = (
     "/run/live/medium/live/filesystem.squashfs",
@@ -149,7 +169,7 @@ class Engine:
                 raise RuntimeError("refusing to install onto %s: it is the live "
                                    "medium this machine booted from" % self.target)
         for tool in ("sgdisk", "pvcreate", "vgcreate", "lvcreate", "mkfs.ext4",
-                     "mkfs.vfat", "unsquashfs", "grub-install",
+                     "mkfs.vfat", "unsquashfs", "grub-install", "efibootmgr",
                      "vgs", "pvs", "vgchange", "vgremove"):
             if not shutil.which(tool):
                 raise RuntimeError("missing tool: %s" % tool)
@@ -206,14 +226,19 @@ class Engine:
     # -- steps -----------------------------------------------------------------
     def partition(self):
         self.progress("Partitioning %s..." % self.target)
-        self.log("partitioning %s (GPT: bios_grub, EFI, LVM)" % self.target)
+        self.log("partitioning %s (GPT: bios_grub, /boot, EFI, LVM)" % self.target)
         self.run(["sgdisk", "--zap-all", self.target])
         self.run(["sgdisk", "-n", "1:0:+%dM" % BOOT_MB, "-t", "1:ef02",
                   "-c", "1:KubeOS bios boot", self.target])
-        self.run(["sgdisk", "-n", "2:0:+%dM" % EFI_MB, "-t", "2:ef00",
-                  "-c", "2:KubeOS EFI", self.target])
-        self.run(["sgdisk", "-n", "3:0:0", "-t", "3:8e00",
-                  "-c", "3:KubeOS LVM", self.target])
+        # /boot is its own ext4 partition, outside LVM: GRUB reads the kernel and
+        # initrd without activating LVM, which is simpler and more robust (and is
+        # the prerequisite for LUKS later). 1 GiB holds several kernels/initrds.
+        self.run(["sgdisk", "-n", "2:0:+%dM" % BOOTFS_MB, "-t", "2:8300",
+                  "-c", "2:KubeOS boot", self.target])
+        self.run(["sgdisk", "-n", "3:0:+%dM" % EFI_MB, "-t", "3:ef00",
+                  "-c", "3:KubeOS EFI", self.target])
+        self.run(["sgdisk", "-n", "4:0:0", "-t", "4:8e00",
+                  "-c", "4:KubeOS LVM", self.target])
         self.run(["partprobe", self.target], check=False)
         time.sleep(1)
 
@@ -228,7 +253,7 @@ class Engine:
         """
         self.progress("Creating the volume group...")
         root_gib = int(self.a.get("Root", "32") or 32)
-        pv = part(self.target, 3)
+        pv = part(self.target, 4)
         self.log("LVM: %s -> %s, lv-root %dG" % (pv, VG, root_gib))
         self.run(["pvcreate", "-y", "-ff", pv])
         self.run(["vgcreate", VG, pv])
@@ -236,18 +261,25 @@ class Engine:
 
     def filesystems(self):
         self.progress("Formatting the filesystems...")
-        self.log("filesystems: ext4 on lv-root, vfat on the EFI partition")
-        self.run(["mkfs.ext4", "-q", "-F", "-L", "kubeos-root",
+        self.log("filesystems: ext4 on /boot and lv-root, vfat on the EFI partition")
+        self.run(["mkfs.ext4", "-q", "-F", "-m", "1", "-L", "kubeos-boot",
+                  part(self.target, 2)])
+        self.run(["mkfs.ext4", "-q", "-F", "-m", "1", "-L", "kubeos-root",
                   "/dev/%s/lv-root" % VG])
-        self.run(["mkfs.vfat", "-F", "32", "-n", "KUBEOS-EFI", part(self.target, 2)])
+        self.run(["mkfs.vfat", "-F", "32", "-n", "KUBEOS-EFI", part(self.target, 3)])
 
     def mount_target(self):
         self.progress("Mounting the target...")
         self.log("mounting the new system under /target")
         os.makedirs("/target", exist_ok=True)
         self.run(["mount", "/dev/%s/lv-root" % VG, "/target"])
+        # /boot is mounted BEFORE copy_root(): unsquashfs then writes the squashfs's
+        # /boot (kernel, initrd, grub files) onto the separate /boot partition
+        # instead of the root LV, which is exactly where GRUB will look for it.
+        os.makedirs("/target/boot", exist_ok=True)
+        self.run(["mount", part(self.target, 2), "/target/boot"])
         os.makedirs("/target/boot/efi", exist_ok=True)
-        self.run(["mount", part(self.target, 2), "/target/boot/efi"])
+        self.run(["mount", part(self.target, 3), "/target/boot/efi"])
 
     def copy_root(self):
         self.progress("Copying data to disk...")
@@ -256,9 +288,16 @@ class Engine:
         self.run(["unsquashfs", "-f", "-d", "/target", squash])
 
     def bind_mounts(self):
+        # /sys is mounted RECURSIVELY (-R, not --bind): grub-install's efibootmgr step
+        # needs /sys/firmware/efi/efivars, which is a separate efivarfs mount under
+        # /sys and is NOT included in a plain bind mount. Without it grub-install
+        # warns "EFI variables cannot be set on this system" and no KubeOS NVRAM
+        # entry is created (measured 2026-12-01 on a UEFI install: the ESP had
+        # /EFI/KubeOS but efibootmgr showed no KubeOS entry).
         for path in ("dev", "proc", "sys", "run"):
             os.makedirs("/target/" + path, exist_ok=True)
-            self.run(["mount", "--bind", "/" + path, "/target/" + path], check=False)
+            flag = "-R" if path == "sys" else "--bind"
+            self.run(["mount", flag, "/" + path, "/target/" + path], check=False)
 
     def configure(self):
         self.progress("Configuring the system...")
@@ -270,13 +309,21 @@ class Engine:
                         "127.0.1.1\t%s\n"
                         "::1\t\tlocalhost ip6-localhost ip6-loopback\n" % hostname)
 
-        # fstab: root and EFI only. No swap entry - Kubernetes requires swap off
+        # fstab: root, /boot and EFI. No swap entry - Kubernetes requires swap off
         # (see lvm()), and the data pool is created at first boot.
+        # /boot is a separate ext4 partition (outside LVM) so GRUB reads the kernel
+        # without activating LVM; it is also the prerequisite for LUKS.
+        # noatime: the kernel otherwise writes a timestamp on every file read, which
+        # is pure SSD wear on an appliance. -m 1 on mkfs.ext4 (filesystems()) keeps
+        # the reserved blocks at 1% instead of 5%; fstrim.timer is enabled by
+        # util-linux, so no `discard` mount option is needed.
         root_uuid = self.uuid("/dev/%s/lv-root" % VG)
-        efi_uuid = self.uuid(part(self.target, 2))
+        boot_uuid = self.uuid(part(self.target, 2))
+        efi_uuid = self.uuid(part(self.target, 3))
         lines = ["# /etc/fstab - written by the KubeOS installer",
-                 "UUID=%s\t/\text4\terrors=remount-ro\t0\t1" % root_uuid,
-                 "UUID=%s\t/boot/efi\tvfat\tumask=0077\t0\t1" % efi_uuid]
+                 "UUID=%s\t/\text4\terrors=remount-ro,noatime\t0\t1" % root_uuid,
+                 "UUID=%s\t/boot\text4\terrors=remount-ro,noatime\t0\t2" % boot_uuid,
+                 "UUID=%s\t/boot/efi\tvfat\tumask=0077,noatime\t0\t1" % efi_uuid]
         self.write_file("/target/etc/fstab", "\n".join(lines) + "\n")
 
         self.write_locale()
@@ -302,14 +349,16 @@ class Engine:
                         % (VG, self.a.get("Data", "0") or "0",
                            self.a.get("Minfree", "8") or "8"))
 
-        # A fresh machine identity, so every install is not the same host. An EMPTY
-        # /etc/machine-id is systemd's documented "generate a new one on first boot"
-        # trigger; DELETING the file instead makes systemd demand a writable /etc
-        # before the root has been remounted read-write, which it is not at that
-        # point - the first boot then logs "System cannot boot: Missing
-        # /etc/machine-id and /etc is mounted read-only" (measured 2026-11-29).
+        # The machine identity is regenerated in strip_live(), AFTER the live
+        # packages are purged and BEFORE the initramfs is rebuilt - see
+        # regenerate_identity(). It used to be an EMPTY /etc/machine-id here, which
+        # relies on systemd generating one at first boot; the installed system must
+        # not depend on that (systemd.ssh_auto=no is on its command line, and a
+        # machine-id generated at first boot is one more thing that can go wrong).
+        # Deleting the file WITHOUT recreating it is still wrong: systemd then wants
+        # a writable /etc before the root is remounted read-write (measured
+        # 2026-11-29), which is why regenerate_identity() writes a real id at once.
         if not self.dry:
-            self.write_file("/target/etc/machine-id", "")
             for path in ("/target/var/lib/kubeos/initialized",):
                 try:
                     os.unlink(path)
@@ -499,10 +548,12 @@ class Engine:
             self.log("  could not write %s: %s" % (path, exc))
 
     def write_email(self):
-        """The administrator's address, if one was given. It is OPTIONAL and it is not
-        an account: it is where this node sends its own alerts (node NotReady, disk
-        nearly full, certificate expiring), and the dashboard's Notifications page
-        edits it afterwards. Stored as one line in /etc/kubeos/admin-email."""
+        """The administrator's address. The installer now REQUIRES it (user,
+        2026-12-01), but the engine still tolerates a missing value so an older
+        answers.json does not fail the install. It is not an account: it is where
+        this node sends its own alerts (node NotReady, disk nearly full, certificate
+        expiring), and the dashboard's Notifications page edits it afterwards.
+        Stored as one line in /etc/kubeos/admin-email."""
         email = (self.a.get("Email address") or "").strip()
         if not email:
             self.log("no administrator address given; alerts stay on this node")
@@ -564,38 +615,335 @@ class Engine:
         and switches root, and it is what made getty@tty1's
         `ConditionPathExists=/dev/tty0` fail on the installed system (measured
         2026-11-29: the local console had no login prompt while the serial one did).
-        A Debian-installer install has none of this. Removing the live packages and
-        rebuilding the initramfs is what makes the installed system boot exactly like
-        a d-i install - the user's question, 2026-11-29: "cann't it possible kubeos
-        installer work like debian installer..??"
+        A Debian-installer install has none of this.
+
+        The order matters and is the one the user asked for (2026-12-01): purge the
+        packages, remove what they leave on the disk, give the machine its own
+        identity, rebuild the initramfs (which drops live-boot's hook), and only then
+        let bootloader() run update-grub. `dpkg -r` was the old bug: it left every
+        package in state `rc` and never touched live-boot-initramfs-tools,
+        live-boot-doc or live-config-doc, so the installed system kept injecting live
+        hooks into every initramfs (measured on a test VM: `rc live-boot ...`,
+        `ii live-boot-initramfs-tools`).
         """
         self.progress("Cleaning up the live system...")
-        self.log("removing the live-boot packages from the new system")
-        rc = self.run(["chroot", "/target", "dpkg", "-r", "live-boot", "live-config",
-                       "live-config-systemd", "live-tools"], check=False)
-        if rc != 0:
-            self.log("WARNING: could not remove the live packages (rc=%s); the "
-                     "installed system keeps the live initramfs" % rc)
+        self.purge_live_packages()
+        self.remove_live_leftovers()
+        self.regenerate_identity()
         self.log("rebuilding the initramfs without the live-boot hook")
-        rc = self.run(["chroot", "/target", "update-initramfs", "-u", "-k", "all"],
-                      check=False)
+        if glob.glob("/target/boot/initrd.img-*"):
+            cmd = ["update-initramfs", "-u", "-k", "all"]
+        else:
+            # `-u` only refreshes an initrd that already exists and prints "Nothing
+            # to do" with exit 0 when there is none (2026-11-22 lesson); `-c`
+            # creates one.
+            cmd = ["update-initramfs", "-c", "-k", "all"]
+        rc = self.run(["chroot", "/target"] + cmd, check=False)
         if rc != 0:
             self.log("WARNING: update-initramfs failed (rc=%s)" % rc)
+
+    def dpkg_packages(self):
+        """Every package name dpkg knows on the target, in ANY state.
+
+        `rc` counts: a removed-but-not-purged package is exactly what the old
+        `dpkg -r` left behind. Reading the target's own database (not the live
+        one) is what makes the purge list correct.
+        """
+        status = "/target/var/lib/dpkg/status"
+        if not os.path.exists(status):
+            self.log("WARNING: %s is missing; cannot list the target's packages"
+                     % status)
+            return set()
+        out = subprocess.run(
+            ["dpkg-query", "--admindir=/target/var/lib/dpkg", "-W",
+             "-f=${Package}\\n"],
+            capture_output=True, text=True).stdout
+        return set(line.strip() for line in out.splitlines() if line.strip())
+
+    def purge_live_packages(self):
+        """Purge the live packages and anything only they needed.
+
+        Only names dpkg already knows are passed to apt-get: apt aborts the WHOLE
+        operation with "Unable to locate package" when one name is unknown, and the
+        chroot's apt lists may be empty, so a name that is simply not installed
+        would otherwise turn the purge into a no-op. `apt-get purge` (not `dpkg -r`)
+        is what removes the conffiles and lets the maintainer scripts clean up.
+        """
+        known = self.dpkg_packages()
+        wanted = [p for p in LIVE_PACKAGES if p in known]
+        for prefix in LIVE_EXTRA_PREFIXES:
+            wanted += sorted(p for p in known if p.startswith(prefix))
+        if not wanted:
+            self.log("no live or calamares packages are installed")
+            return
+        self.log("purging: %s" % " ".join(wanted))
+        rc = self.run(["chroot", "/target", "apt-get", "-y", "purge"] + wanted,
+                      check=False)
+        if rc != 0:
+            self.log("WARNING: apt-get purge failed (rc=%s); trying dpkg --purge" % rc)
+            self.run(["chroot", "/target", "dpkg", "--purge"] + wanted, check=False)
+        self.log("removing packages that only the live session needed")
+        rc = self.run(["chroot", "/target", "apt-get", "-y", "autoremove", "--purge"],
+                      check=False)
+        if rc != 0:
+            self.log("WARNING: apt-get autoremove --purge failed (rc=%s)" % rc)
+
+    def remove_live_leftovers(self):
+        """Delete what the live packages leave on the disk.
+
+        /etc/live and /lib/live are their configuration and scripts; the live
+        account, its autologin getty override and its NOPASSWD sudo rule are what
+        live-config sets up at boot. live-config creates the account in the live
+        overlay, so it is normally NOT on the disk - but an older ISO or a build
+        that created it in the chroot would leave it, and a passwordless `user`
+        account on an installed node is a security hole, not a cosmetic leftover.
+        """
+        if self.dry:
+            self.log("  (dry run: would remove /etc/live, /lib/live, the live "
+                     "account and its sudoers rule)")
+            return
+        seen = set()
+        # Never delete files a package still owns: if the purge failed, the package
+        # check in kubeos-verify-clean fails the install, and removing its files
+        # here would only leave dpkg inconsistent on top of that.
+        still = [p for p in LIVE_PACKAGES if p in self.dpkg_packages()]
+        if still:
+            self.log("  note: %s still installed; not deleting their files"
+                     % ", ".join(still))
+        else:
+            for path in ("/target/etc/live", "/target/usr/lib/live",
+                         "/target/lib/live"):
+                real = os.path.realpath(path)
+                if real in seen or not os.path.lexists(path):
+                    continue
+                seen.add(real)
+                if os.path.islink(path):
+                    # /lib/live can be a symlink into the live session's /run;
+                    # remove the link, never the directory it points at.
+                    self.log("removing the symlink %s -> %s"
+                             % (path, os.readlink(path)))
+                    try:
+                        os.unlink(path)
+                    except OSError as exc:
+                        self.log("  note: could not remove %s: %s" % (path, exc))
+                    continue
+                count = 0
+                for _root, _dirs, files in os.walk(path):
+                    count += len(files)
+                self.log("removing %s (%d file(s))" % (path, count))
+                shutil.rmtree(path, ignore_errors=True)
+
+        if self.target_has_user(LIVE_USER):
+            self.log("removing the live account '%s'" % LIVE_USER)
+            self.run(["chroot", "/target", "userdel", "-r", LIVE_USER], check=False)
+            self.run(["chroot", "/target", "groupdel", LIVE_USER], check=False)
+
+        for path in glob.glob("/target/etc/systemd/system/**/*autologin*",
+                              recursive=True):
+            self.log("removing the autologin override %s" % path)
+            try:
+                os.unlink(path)
+            except OSError as exc:
+                self.log("  note: could not remove %s: %s" % (path, exc))
+
+        self.remove_live_sudoers()
+
+    @staticmethod
+    def target_has_user(name):
+        try:
+            with open("/target/etc/passwd") as fh:
+                return any(line.startswith(name + ":") for line in fh)
+        except OSError:
+            return False
+
+    def remove_live_sudoers(self):
+        """Drop live-config's NOPASSWD rule for the live account.
+
+        It writes /etc/sudoers.d/live, so deleting that file is the normal case.
+        A rule in another file is commented out instead, and `visudo -cf` proves
+        the result still parses - a broken /etc/sudoers locks the administrator
+        out of sudo on the installed machine.
+        """
+        path = "/target/etc/sudoers.d/live"
+        if os.path.exists(path):
+            self.log("removing %s" % path)
+            try:
+                os.unlink(path)
+            except OSError as exc:
+                self.log("  note: could not remove %s: %s" % (path, exc))
+
+        user_re = re.compile(r"(?<![A-Za-z0-9_-])%s(?![A-Za-z0-9_-])"
+                             % re.escape(LIVE_USER))
+        for path in ["/target/etc/sudoers"] + sorted(
+                glob.glob("/target/etc/sudoers.d/*")):
+            try:
+                with open(path) as fh:
+                    lines = fh.readlines()
+            except OSError:
+                continue
+            changed = False
+            for i, line in enumerate(lines):
+                if "NOPASSWD" in line and user_re.search(line):
+                    lines[i] = ("# kubeos: removed NOPASSWD rule for the live user: "
+                                + line)
+                    changed = True
+            if not changed:
+                continue
+            backup = path + ".kubeos-bak"
+            shutil.copy2(path, backup)
+            with open(path, "w") as fh:
+                fh.writelines(lines)
+            if self.run(["chroot", "/target", "visudo", "-cf",
+                         path[len("/target"):]], check=False) != 0:
+                shutil.copy2(backup, path)
+                self.log("  WARNING: %s did not parse after the edit; restored" % path)
+            else:
+                self.log("commented out the NOPASSWD rule for '%s' in %s"
+                         % (LIVE_USER, path))
+            try:
+                os.unlink(backup)
+            except OSError:
+                pass
+
+    def regenerate_identity(self):
+        """Give the installed machine its own machine-id and SSH host keys.
+
+        The ISO ships an EMPTY /etc/machine-id (hook 8060) and NO host keys (hook
+        8050), and the installed root is the live root, so without this every
+        install shares the ISO's (empty) identity and has no host keys at all.
+        `systemd.ssh_auto=no` is on the installed command line, so systemd will not
+        generate the keys at boot either - they have to exist here.
+
+        What the ISO carried is recorded first, so kubeos-verify-clean can prove
+        the installed values are not the ISO's.
+        """
+        if self.dry:
+            self.log("  (dry run: would regenerate /etc/machine-id and the SSH "
+                     "host keys)")
+            return
+        iso_mid = self.read_target("/etc/machine-id").strip()
+        iso_fps = self.ssh_fingerprints("/target")
+        self.write_file("/target" + IDENTITY_RECORD,
+                        "# KubeOS: the identity the ISO carried, recorded by the\n"
+                        "# installer before it regenerated both. Read by\n"
+                        "# kubeos-verify-clean (check 7). Do not edit.\n"
+                        "ISO_MACHINE_ID=%s\n"
+                        "ISO_SSH_FINGERPRINTS=%s\n" % (iso_mid, ";".join(iso_fps)))
+
+        try:
+            os.unlink("/target/etc/machine-id")
+        except OSError:
+            pass
+        rc = self.run(["chroot", "/target", "systemd-machine-id-setup"], check=False)
+        mid = self.read_target("/etc/machine-id").strip()
+        if rc != 0 or not re.fullmatch(r"[0-9a-f]{32}", mid):
+            mid = uuid.uuid4().hex
+            self.write_file("/target/etc/machine-id", mid + "\n")
+            self.log("  note: systemd-machine-id-setup failed; wrote a random id")
+        self.log("machine-id: %s" % mid)
+
+        for path in glob.glob("/target/etc/ssh/ssh_host_*"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        rc = self.run(["chroot", "/target", "env", "DEBIAN_FRONTEND=noninteractive",
+                       "dpkg-reconfigure", "-f", "noninteractive",
+                       "openssh-server"], check=False)
+        if not glob.glob("/target/etc/ssh/ssh_host_*_key"):
+            self.log("  note: dpkg-reconfigure did not create the host keys "
+                     "(rc=%s); running ssh-keygen -A" % rc)
+            self.run(["chroot", "/target", "ssh-keygen", "-A"], check=False)
+        fps = self.ssh_fingerprints("/target")
+        if fps:
+            self.log("ssh host keys: %d generated" % len(fps))
+        else:
+            self.log("WARNING: no SSH host keys were generated; sshd will not start")
+
+    @staticmethod
+    def read_target(path):
+        try:
+            with open("/target" + path) as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    @staticmethod
+    def ssh_fingerprints(root):
+        """The SHA256 fingerprints of the host keys under <root>/etc/ssh, sorted,
+        so two sets can be compared as one string."""
+        fps = []
+        for path in sorted(glob.glob(root + "/etc/ssh/ssh_host_*_key")):
+            out = subprocess.run(["ssh-keygen", "-lf", path],
+                                 capture_output=True, text=True).stdout.split()
+            if len(out) >= 2:
+                fps.append(out[1])
+        return fps
+
+    def sanitize_grub(self):
+        """The installed menu must not carry the live session's kernel arguments.
+
+        grub-mkconfig builds the menu from /etc/default/grub and /etc/default/grub.d,
+        and the KubeOS drop-in there is clean - but a live-build hook or a future
+        package could put boot=live back into one of them, and then every boot of
+        the installed system would look for a live medium. Strip the tokens from
+        the linux lines and say so, so the source can be fixed.
+        """
+        path = "/target/boot/grub/grub.cfg"
+        try:
+            with open(path) as fh:
+                lines = fh.readlines()
+        except OSError:
+            return
+        drop = ("boot=live", "toram", "components", "persistence", "persistent")
+        changed = 0
+        out = []
+        for line in lines:
+            words = line.split()
+            if words and words[0] in ("linux", "linuxefi"):
+                kept = [w for w in words
+                        if w not in drop and not w.startswith("persistence=")]
+                if len(kept) != len(words):
+                    changed += 1
+                    line = " ".join(kept) + "\n"
+            out.append(line)
+        if not changed:
+            self.log("grub.cfg carries no live-session arguments")
+            return
+        with open(path, "w") as fh:
+            fh.writelines(out)
+        self.log("WARNING: removed live-session arguments from %d grub.cfg line(s); "
+                 "fix the source in /etc/default/grub.d" % changed)
 
     def bootloader(self):
         self.progress("Installing the boot loader on %s..." % self.target)
         self.log("installing GRUB for BIOS and UEFI")
         bios = self.run(["chroot", "/target", "grub-install", "--target=i386-pc",
                          "--boot-directory=/boot", self.target], check=False)
+        # UEFI, two passes. The first creates a REAL firmware boot entry
+        # (efibootmgr, --bootloader-id=KubeOS); the second writes the removable
+        # fallback /EFI/BOOT/BOOTX64.EFI. `--removable` alone was the old code and it
+        # creates NO NVRAM entry, so firmware that does not fall back to that path
+        # (or another OS owning the first entry) would not boot the disk without a
+        # manual selection (2026-12-01 review).
         efi = self.run(["chroot", "/target", "grub-install", "--target=x86_64-efi",
                         "--efi-directory=/boot/efi", "--boot-directory=/boot",
-                        "--removable"], check=False)
-        if bios != 0 and efi != 0:
+                        "--bootloader-id=KubeOS"], check=False)
+        efi_fallback = self.run(["chroot", "/target", "grub-install",
+                                 "--target=x86_64-efi", "--efi-directory=/boot/efi",
+                                 "--boot-directory=/boot", "--removable"],
+                                check=False)
+        efi_ok = efi == 0 or efi_fallback == 0
+        if bios != 0 and not efi_ok:
             raise RuntimeError("GRUB could not be installed for BIOS or UEFI")
         if bios != 0:
             self.log("  note: BIOS install failed, this disk boots UEFI only")
-        if efi != 0:
+        if not efi_ok:
             self.log("  note: UEFI install failed, this disk boots BIOS only")
+        elif efi != 0:
+            self.log("  note: the UEFI NVRAM entry could not be created (efibootmgr "
+                     "failed); only the removable fallback /EFI/BOOT/BOOTX64.EFI is "
+                     "installed")
         # update-grub is a wrapper around grub-mkconfig; use whichever exists, and
         # fail loudly if neither does - a system without grub.cfg does not boot.
         # (It used to ignore the fallback's exit code, so a half-installed system
@@ -605,6 +953,10 @@ class Engine:
             if self.run(["chroot", "/target", "grub-mkconfig", "-o",
                          "/boot/grub/grub.cfg"], check=False) != 0:
                 raise RuntimeError("no grub.cfg could be generated for the new system")
+        # update-grub runs AFTER update-initramfs (strip_live) on purpose: the
+        # initramfs is what boots, and the menu must describe the system that is
+        # already clean.
+        self.sanitize_grub()
 
     def verify(self):
         """Look at what was actually written before the UI says "complete". A
@@ -621,9 +973,48 @@ class Engine:
             problems.append("no kernel in /target/boot")
         if not glob.glob("/target/boot/initrd.img-*"):
             problems.append("no initramfs in /target/boot")
+        # On a UEFI boot the installed disk must have a firmware boot entry, not only
+        # the removable fallback. grub-install WARNS instead of failing when it cannot
+        # write the efivars, so check the result here (2026-12-01: the first UEFI
+        # install had /EFI/KubeOS on the ESP but no efibootmgr entry).
+        if os.path.isdir("/sys/firmware/efi"):
+            out = subprocess.run(["efibootmgr", "-v"], capture_output=True,
+                                 text=True).stdout
+            if "KubeOS" in out:
+                self.log("UEFI boot entry: KubeOS is in the firmware boot menu")
+            else:
+                self.log("WARNING: no KubeOS entry in the UEFI boot menu; the disk "
+                         "boots only through the removable fallback "
+                         "/EFI/BOOT/BOOTX64.EFI")
+        # The clean check is the definition of "no live-session leftovers" (packages,
+        # initramfs hook, grub arguments, /etc/live, the live account, machine-id and
+        # SSH host keys). It prints one PASS/FAIL line per check into the install log,
+        # so a failure names the leftover instead of only saying "failed".
+        self.log("checking for live-session leftovers")
+        checker = "/target/usr/bin/kubeos-verify-clean"
+        if os.path.exists(checker):
+            if self.run([checker, "--root", "/target"], check=False) != 0:
+                problems.append("live-session leftovers remain (see the FAIL lines "
+                                "above)")
+            else:
+                # The check passed, so the installed system must not carry the
+                # verification machinery: the checker and the ISO-identity record
+                # are installer tools, not part of the product (user, 2026-12-01:
+                # "i don't want it anymore after installation is completed"). On a
+                # FAIL both are kept, so the admin can re-run the checker on the
+                # target and see the same lines.
+                for path in (checker, "/target" + IDENTITY_RECORD):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                self.log("removed the clean-check tooling from the installed system")
+        else:
+            self.log("  note: %s is missing; the clean check did not run" % checker)
         if problems:
             raise RuntimeError("; ".join(problems))
-        self.log("verified: grub.cfg, fstab, hostname, kernel and initramfs are in place")
+        self.log("verified: grub.cfg, fstab, hostname, kernel and initramfs are in "
+                 "place, and no live-session leftovers remain")
 
     def save_log(self):
         """Keep the install log on the new system: /run dies with the live session,
@@ -647,7 +1038,7 @@ class Engine:
 
     def unmount(self):
         for path in ("opt/local-path-provisioner", "run", "sys", "proc", "dev",
-                     "boot/efi", ""):
+                     "boot/efi", "boot", ""):
             self.run(["umount", "-R", "/target/" + path] if path else ["umount", "/target"],
                      check=False)
 
