@@ -294,10 +294,20 @@ class Engine:
         # warns "EFI variables cannot be set on this system" and no KubeOS NVRAM
         # entry is created (measured 2026-12-01 on a UEFI install: the ESP had
         # /EFI/KubeOS but efibootmgr showed no KubeOS entry).
-        for path in ("dev", "proc", "sys", "run"):
+        for path in ("dev", "proc", "sys"):
             os.makedirs("/target/" + path, exist_ok=True)
             flag = "-R" if path == "sys" else "--bind"
             self.run(["mount", flag, "/" + path, "/target/" + path], check=False)
+        # /run is deliberately NOT the live system's /run. Bind-mounting it put the LIVE
+        # systemd's socket at /target/run/systemd/private, so inside `chroot /target` the
+        # Debian guard `[ -d /run/systemd/system ]` was true and `systemctl` acted on the
+        # installer instead of the target: dpkg-reconfigure openssh-server restarted the
+        # live sshd, and kubeos-storage-init ran daemon-reload / enable --now on the live
+        # system. A private tmpfs gives the chroot an empty /run, so systemctl fails and
+        # maintainer scripts skip their systemd work - which is what a chroot expects. The
+        # target's units are enabled by the packages' .wants links, not by these calls.
+        os.makedirs("/target/run", exist_ok=True)
+        self.run(["mount", "-t", "tmpfs", "tmpfs", "/target/run"], check=False)
 
     def configure(self):
         self.progress("Configuring the system...")
