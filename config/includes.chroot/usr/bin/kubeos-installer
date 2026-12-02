@@ -989,6 +989,11 @@ class Installer:
         return None
 
     def change(self, delta):
+        # Any edit dismisses the previous validation message: it described the form
+        # as it was before this key, and leaving it up made a field the user had
+        # just fixed still look wrong (user, 2026-12-02: the hostname warning stayed
+        # on screen while the new name was being typed).
+        self.message = ""
         f = self.focused_field()
         if f and f.kind == "select" and f.options:
             f.index = (f.index + delta) % len(f.options)
@@ -1040,6 +1045,7 @@ class Installer:
         f = self.items()[self.dropdown["field"]]
         if pick:
             f.index = self.dropdown["index"]
+            self.message = ""
             self.refresh_timezone()
         f.reset_filter()
         self.dropdown = None
@@ -1114,7 +1120,13 @@ class Installer:
             if not s.fields[0].value:
                 return "Tick the box to accept the licence terms"
         if s.title.startswith("Network"):
-            adapter = s.fields[0].value.strip()
+            # A select field keeps the choice in index/options, not in .value: .value
+            # stays "" until something writes it, so reading it here made the
+            # "no wired network adapter" warning fire even with an adapter selected
+            # (user, 2026-12-02: "ethernet adapter is there but it still showing
+            # wrong message"). shown() is what the page displays and what answer()
+            # stores for the engine.
+            adapter = s.fields[0].shown().strip()
             name = adapter.split()[0] if adapter else ""
             if not name or adapter.startswith("no wired network adapter"):
                 return ("No wired network adapter found. KubeOS installs over a "
@@ -1240,6 +1252,7 @@ class Installer:
         the same page: a typo in a masked field is otherwise invisible until the
         login prompt after the install (user, 2026-11-30).
         """
+        self.message = ""
         if not f.toggle():
             return
         for other in self.screen().fields:
@@ -1760,10 +1773,12 @@ class Installer:
         elif code == KEY_BACKSPACE:
             f = self.focused_field()
             if f:
+                self.message = ""
                 f.backspace()
         elif code == KEY_DELETE:
             f = self.focused_field()
             if f:
+                self.message = ""
                 f.delete()
         elif code == KEY_ENTER:
             self.activate()
@@ -1777,6 +1792,7 @@ class Installer:
                 # character, which is why this is not handled globally.
                 self.toggle_check(f)
             elif ch and f:
+                self.message = ""
                 if f.kind == "select" and f.filterable:
                     # Typing on a filterable select opens it with the filter
                     # already applied: nobody should have to press Enter first to
