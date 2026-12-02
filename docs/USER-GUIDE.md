@@ -392,6 +392,48 @@ certificate step).
 
 ### 12.3 Joining and leaving are covered in sections 7 and 8.
 
+### 12.4 Notifications and alerts
+
+KubeOS sends its own alerts by email: a disk that is almost full, certificates that are about
+to expire, and a node that is not `Ready`. The installer asks for the administrator address;
+the SMTP relay that actually delivers the mail is configured afterwards.
+
+**The administrator address** is stored in `/etc/kubeos/admin-email`. It is a local "send
+alerts to" setting: never verified, and never sent anywhere except the SMTP relay you
+configure.
+
+**The SMTP relay** is set on the dashboard's **Notifications** page: host, port, TLS
+(STARTTLS, TLS or none), username, password, and an optional From address. **Save** writes
+`/etc/kubeos/smtp.conf` and `/etc/msmtprc` (both `0600`, root only); the password is never sent
+back to the page. **Send test email** sends one message to the administrator address, so you
+know the relay works before an alert depends on it.
+
+The same settings can be written from the CLI:
+
+```sh
+kubeos-alerts-config show
+kubeos-alerts-config set --email admin@example.com \
+    --smtp-host smtp.gmail.com --smtp-port 587 \
+    --smtp-user you@gmail.com --smtp-from you@gmail.com --smtp-tls starttls \
+    --smtp-password '<app password>'
+kubeos-alerts-config test
+```
+
+**What is checked.** `kubeos-alerts` runs every 15 minutes from `kubeos-alerts.timer` and
+checks the disks, the control-plane certificates and the node's `Ready` state. A check that
+keeps failing is mailed once per day, not every run; the "already told them" record is
+`/var/lib/kubeos/alerts-state.json`. `kubeos-alerts --dry-run` prints what would be sent and
+sends nothing.
+
+**Gmail example.** Gmail does not accept an account password over SMTP. Enable 2-Step
+Verification, create an **App password** (Google Account → Security → App passwords), and use
+`smtp.gmail.com`, port `587`, STARTTLS, with that app password. Revoke the app password when
+you no longer need it.
+
+**Without a relay.** A node with no SMTP relay is still a working node: `kubeos-alerts` says
+"no SMTP relay … nothing can be delivered" and exits 0, and the Notifications page shows the
+address with the test button disabled.
+
 ---
 
 ## 13. Command line reference
@@ -408,6 +450,16 @@ kubectl -n <ns> exec -it <pod> -- sh   # a shell inside a pod
 sudo kubeos-trust-ca --system      # trust the cluster CA on this machine
 systemctl status kubelet           # the node's Kubernetes agent
 journalctl -u kubelet -f           # its log
+
+kubeos-dashboard-status            # dashboard and node health
+kubeos-node-token                  # print the join string for a new worker
+kubeos-disks-create vg|thinpool    # create the data volume group / thin pool
+kubeos-nfs attach|list|browse      # attach and browse an NFS export
+kubeos-rebalance plan|run          # spread the pods over the nodes
+kubeos-node-restart                # restart this node (typed confirmation)
+kubeos-node-poweroff               # power off this node (typed confirmation)
+kubeos-alerts                      # check and send the alerts now
+kubeos-alerts-config show|set|test # notification settings
 ```
 
 Versions on a current KubeOS node: Kubernetes v1.37, containerd 2.x, Debian 13 base.
